@@ -1,9 +1,10 @@
+import { useLocalSearchParams } from "expo-router";
 import { Typography } from "heroui-native";
 import { useState } from "react";
 import { Linking } from "react-native";
 import { useUniwind } from "uniwind";
 import { mobileAnalytics } from "@/features/analytics/mobile-analytics";
-import { ServerNotificationSettings } from "@/features/push-notifications/components/server-notification-settings";
+import { NotificationMatrix } from "@/features/push-notifications/components/notification-matrix";
 import { pushNotificationsNative } from "@/features/push-notifications/push-notifications-native";
 import { SettingsContent, SettingsRow, SettingsSection } from "@/features/settings/components/settings-content";
 import { SettingsPicker, SettingsSwitch } from "@/features/settings/components/settings-controls";
@@ -12,21 +13,14 @@ import {
   savePushNotificationPreference,
   usePushNotificationPreference,
 } from "@/features/settings/model/push-notifications";
-import { useMobileWorkspace } from "@/features/workspace/context/mobile-workspace-context";
 import { haptics } from "@/shared/lib/haptics";
 import { isAndroid } from "@/shared/lib/platform";
 import { useText } from "@/shared/lib/text";
 
-/**
- * The screen goes from the ways the phone tells the user, to the one sound that they play, to the
- * choices for each server, which the desktop app has in its server settings. On iOS, notifications
- * and Live Activities tell the user, and the sound is there while either is on. Android has
- * notifications only, which reach the phone through Google.
- */
 export function NotificationsSettingsScreen() {
   const { t } = useText();
   const { theme } = useUniwind();
-  const { servers } = useMobileWorkspace();
+  const { serverId, agentId } = useLocalSearchParams<{ serverId?: string; agentId?: string }>();
   const preference = usePushNotificationPreference();
   const liveActivities = useLiveActivitiesPreference();
   const [error, setError] = useState<string | null>(null);
@@ -47,6 +41,12 @@ export function NotificationsSettingsScreen() {
     if (change.preview !== undefined) {
       mobileAnalytics.track("notification_settings_action", { action: "preview_toggled", enabled: change.preview });
     }
+    if (change.threadReplies !== undefined) {
+      mobileAnalytics.track("notification_settings_action", {
+        action: "thread_replies_toggled",
+        enabled: change.threadReplies,
+      });
+    }
     void savePushNotificationPreference(change).catch(() => {
       setError(t("mobile.settings.saveFailed"));
       void haptics.notification("error");
@@ -60,15 +60,16 @@ export function NotificationsSettingsScreen() {
 
   return (
     <SettingsContent>
+      <NotificationMatrix initialServerId={serverId} highlightAgentId={agentId} />
       <SettingsSection
-        title={t("mobile.settings.notifications.title")}
+        title={t("mobile.settings.notifications.thisPhone")}
         footer={
           error ??
           (denied
             ? t(isAndroid ? "mobile.settings.notifications.deniedAndroid" : "mobile.settings.notifications.denied")
             : isAndroid
-              ? `${t("mobile.settings.notifications.footerAndroid")}\n\n${t("mobile.settings.notifications.previewFooterAndroid")}`
-              : `${t("mobile.settings.notifications.footer")}\n\n${t("mobile.settings.notifications.previewFooter")}`)
+              ? `${t("mobile.settings.notifications.footerAndroid")}\n\n${t("mobile.settings.notifications.previewFooterAndroid")}\n\n${t("mobile.settings.notifications.threadRepliesFooter")}`
+              : `${t("mobile.settings.notifications.footer")}\n\n${t("mobile.settings.notifications.previewFooter")}\n\n${t("mobile.settings.notifications.threadRepliesFooter")}`)
         }
       >
         <SettingsRow>
@@ -98,6 +99,15 @@ export function NotificationsSettingsScreen() {
             label={t("mobile.settings.notifications.preview")}
             dark={dark}
             onValueChange={(preview) => save({ preview })}
+          />
+        </SettingsRow>
+        <SettingsRow>
+          <SettingsSwitch
+            value={preference.threadReplies}
+            disabled={busy || !preference.enabled}
+            label={t("mobile.settings.notifications.threadReplies")}
+            dark={dark}
+            onValueChange={(threadReplies) => save({ threadReplies })}
           />
         </SettingsRow>
       </SettingsSection>
@@ -135,7 +145,6 @@ export function NotificationsSettingsScreen() {
           isAndroid ? "mobile.settings.notifications.soundFooterAndroid" : "mobile.settings.notifications.soundFooter",
         )}
       >
-        {/* The hosts get the sound with the notification choices, also with notifications off. */}
         <SettingsRow>
           <SettingsSwitch
             value={preference.playSound}
@@ -170,7 +179,6 @@ export function NotificationsSettingsScreen() {
               onChange={(sound) => {
                 void haptics.selection();
                 save({ sound });
-                // Without notification permission the phone plays nothing, as it would for a notification.
                 void pushNotificationsNative?.previewSound(sound).catch(() => undefined);
               }}
             />
@@ -179,9 +187,6 @@ export function NotificationsSettingsScreen() {
           <Typography.Paragraph>{t("mobile.settings.notifications.sound")}</Typography.Paragraph>
         </SettingsRow>
       </SettingsSection>
-      {servers.map((server) => (
-        <ServerNotificationSettings key={server.id} server={server} title={server.name} />
-      ))}
     </SettingsContent>
   );
 }

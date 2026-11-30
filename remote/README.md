@@ -54,6 +54,23 @@ must be in the ticket JWKS that Signal loads (`REMOTE_TICKET_PUBLIC_JWKS` on the
 `REMOTE_TICKET_PUBLIC_KEYS` here). Signal does not store or log the body. Without
 `SLACK_SIGNING_SECRET`, the Slack route answers 503.
 
+## GitHub events
+
+The OpenBot GitHub App sends the events of every installation to one webhook URL,
+`https://signal.openbot.run/v1/github/events`. Signal checks GitHub's `X-Hub-Signature-256` with the
+App's webhook secret (`GITHUB_WEBHOOK_SECRET`, at least 32 bytes), and reads only the event name, the
+delivery ID, the installation ID and the repository ID. Then it passes the exact body to the `ingress`
+socket of every host whose GitHub route names the repository, at the same time. It answers 202 when a
+host saved the event, 204 when no host watches the repository or every host refused it, and 503 when a
+host did not answer. A body larger than 512 KiB gets 413. GitHub does not send an event again by itself:
+an event for a host that is offline is lost, and the host shows the gap in its event history.
+
+An `ingress` socket names its repositories with a GitHub route ticket: an ES256 JWT with the audience
+`openbot-github-route`, signed by the Worker with the remote ticket key, for 5 minutes. The Worker
+checks, with the host's GitHub sign-in, which of the repositories that the host's GitHub triggers watch
+the sign-in can see through an installation of the App. D1 keeps none of it. Signal does not store or
+log the body. Without `GITHUB_WEBHOOK_SECRET`, the GitHub route answers 503.
+
 ## Discord
 
 The OpenBot Discord bot is one bot for every guild that installs it. Signal holds its bot token
@@ -94,7 +111,8 @@ A socket with a Discord route gets a `discord-session` token and the list of the
 bearer of its calls to `POST /v1/discord/api`: post, edit or delete a message, add or remove a
 reaction, read the messages after one message, read a member or channel name, list the guild's roles, answer a button press,
 and upload one file of at most 10 MB. Signal makes each call with the bot token, only in a guild that
-is routed to that socket, and only in a channel of that guild. No post can ping anyone. The token is
+is routed to that socket, and only in a channel of that guild. Only a new text post can ping, and only
+a user that it mentions, never a role or `@everyone`. The token is
 valid while the socket is open.
 
 So the answers and files of Discord conversations pass through Signal. Signal does not store them or
@@ -144,7 +162,9 @@ until the host sends `queued-delivery-ack`. While a host has kept events, Signal
 again once a minute, because a start can fail after the account service answered. A host that
 sent no key gets nothing kept. A restart of Signal loses the queue and the keys: until a sleeping
 host connects again, its events start it but are not kept. Signal remembers at most 100,000 keys
-and 100,000 route answers, and drops the oldest first. Signal names the
+and 100,000 route answers, and drops the oldest first. A generic webhook for a route with no socket
+starts a sleeping hosted server too, at most once in 30 minutes for each host, but Signal keeps
+nothing and answers 503: only the host can check the signature, and the sender sends again. Signal names the
 `ingress-queue` capability in `ready` only when the account service answered `/v2/remote/route-wake`
 when Signal started: only then does a hosted server with a live connection sleep. Deploy the account
 service before Signal.
@@ -154,7 +174,10 @@ service before Signal.
 - Linux with Docker Engine and Docker Compose.
 - A static public IPv4 address.
 - `signal.openbot.run` and `turn.openbot.run` records in DNS only mode.
-- Open ports TCP 443, TCP/UDP 3478, TCP 5349 and UDP 49152-65535.
+- Open ports TCP 443, TCP/UDP 3478, TCP 5349 and UDP 16384-65535 (the coturn relay range). With
+  ufw: `ufw allow 16384:65535/udp comment 'OpenBot TURN relay UDP'`. coturn uses host networking,
+  so ufw applies to it. Without this rule, the firewall drops the first packets that a peer sends to
+  a relay address, and relay connections become slow or fail.
 - A Cloudflare token scoped to DNS edit for the `openbot.run` zone.
 
 The `signal.openbot.run` and `turn.openbot.run` records must be in **DNS only** mode. Do not enable the
@@ -165,7 +188,55 @@ If you already run a reverse proxy on port `443`, set `REMOTE_SIGNAL_BIND_ADDRES
 must terminate TLS and forward the WebSocket to `http://127.0.0.1:8081`. Also set
 `REMOTE_TRUST_PROXY=true` so the IP limits use the client address from `X-Forwarded-For`.
 
-The configuration in `nginx/signal.openbot.run.conf` uses the certificate from the ACME volume. Install
+Each Signal socket uses two Nginx connections: one from the client and one to Signal. The Nginx
+default of 768 connections for each worker holds only about 12,000 sockets on a 32-core machine, less
+than one machine must hold after a failover. Set these in `/etc/nginx/nginx.conf`, and add `reuseport`
+to the `listen 443` lines of the Signal server, so that new sockets go to all workers:
+
+```nginx
+worker_rlimit_nofile 65535;
+events {
+  worker_connections 8192;
+}
+```
+
+A machine with 4 vCPUs has only 4 workers, so 8192 connections for each worker hold only about
+32,000 connections, and each WebSocket uses two of them. When the busiest worker
+(`ls /proc/<worker pid>/fd | wc -l`) is near 8192, set `worker_connections 32768` and
+`worker_rlimit_nofile 65535`.
+
+One source address can open only one connection to the same address and port for each local port, so
+the Linux default port range (32768-60999) limits each hop to about 28,000 connections to Signal.
+On a slots home, Nginx connects to Bun directly, and the configuration spreads these connections over
+the source addresses `127.0.0.2` to `127.0.0.5` (`split_clients` and `proxy_bind`). Linux has all of
+`127.0.0.0/8` on `lo`, so these addresses need no setup. Signal reads the client address from
+`X-Forwarded-For` (`REMOTE_TRUST_PROXY=true`), not from the source address. On a single home, the
+Docker proxy opens a second hop from one address to the container, and `proxy_bind` does not change
+that hop. Count both hops with `ss -tanH state established '( dport = :8081 )' | wc -l`.
+
+When a hop is near the limit, make the port range larger in `/etc/sysctl.d/90-openbot-signal.conf`.
+Keep the start above the fixed ports of the machine, and reserve each TCP port that a service on the
+machine listens on in the new range (`ss -ltnH`), also the ports of stopped containers. For example,
+on `signal1`:
+
+```ini
+net.ipv4.ip_local_port_range = 10000 65535
+net.ipv4.ip_local_reserved_ports = 11211,18123,45432
+```
+
+Apply only this file with `sudo sysctl -p /etc/sysctl.d/90-openbot-signal.conf`. Do not use
+`sysctl --system`: it applies all files again and can undo settings made at run time. To roll back,
+set `net.ipv4.ip_local_port_range = 32768 60999` and an empty `ip_local_reserved_ports`, then delete
+the file. The coturn relay range (16384-65535) already shares ports with the default range; coturn
+tries another port when one is in use.
+
+Before you reload Nginx with `proxy_bind`, make sure that Signal accepts a connection from another
+loopback address: `curl -fsS --interface 127.0.0.2 http://127.0.0.1:8081/health/live` (use the
+Signal port of the machine).
+
+The configurations in `nginx/signal.openbot.run.conf` and `nginx/hooks.openbot.run.conf` use the certificate
+from the ACME volume. `hooks.openbot.run` needs its name in `ACME_EXTRA_DOMAINS` (see
+[Hooks name](../docs/remote-session-deployment.md#hooks-name)). Install
 `openbot-remote-nginx-reload.path` and `openbot-remote-nginx-reload.service` into `/etc/systemd/system/` as
 well. The unit reloads Nginx after the certificate is renewed:
 
@@ -194,9 +265,94 @@ bun run remote:check
 ```
 
 Updating Signal may close the WebSocket. An active WebRTC connection stays up. `remote:update` puts coturn
-into drain and waits for the allocations to finish. A single coturn instance is no protection against machine
-failure. Forcing a coturn restart ends active relay sessions. The client performs an ICE restart and resumes
-a file transfer from the last acknowledged offset once the service is back.
+into drain and waits for the allocations to finish. Forcing a coturn restart ends
+active relay sessions. The client performs an ICE restart and resumes a file transfer from the last
+acknowledged offset once the service is back.
+
+## Signal restart without a gap
+
+A home can run Signal in two slots (`remote-api-blue`, `remote-api-green`, profile `slots`) and
+restart with `remote/scripts/signal-handoff.sh`. The new process takes the state of the old one, and
+the old one closes its sockets in waves. See [Signal restart](../docs/architecture/signal-restart.md).
+These settings are optional:
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| `REMOTE_HANDOFF_TOKEN` | `REMOTE_METRICS_TOKEN` when it has at least 32 bytes | Token of the `/handoff/*` routes on the health port |
+| `REMOTE_HANDOFF_PEER_PORT` | none | Health port of the other slot. Without it, the process runs alone. |
+| `REMOTE_DRAIN_SECONDS` | 90 | Time in which the old process closes its host and client sockets in waves |
+| `REMOTE_DRAIN_INGRESS_PER_SECOND` | 10 | Ingress sockets that the old process closes each second, at the same time as the host and client waves |
+| `REMOTE_STATE_DIR` | none | Directory of the sealed state snapshot. Without it, no snapshot is written. |
+| `REMOTE_STATE_SNAPSHOT_SECONDS` | 30 | Time between two snapshot writes |
+| `REMOTE_HOST_HOME_CHECK_SECONDS` | 300 | Time between two checks that close host sockets whose stored Signal home is another home |
+
+## Two Signal machines
+
+Two Signal machines can run at the same time. Each machine has its own name, and one more name, the
+entry (`signal.openbot.run`), goes to one of them. Set these on each machine:
+
+- `SIGNAL_ID`: the name of this machine in the `signal` ticket claim, `^[a-z0-9-]{1,32}$`.
+- `SIGNAL_ENTRY_HOST`: the entry name, for example `signal.openbot.run`.
+- `SIGNAL_PUBLIC_IPV4`: the public IPv4 address of this machine.
+
+Set `SIGNAL_ENTRY_HOST` and `SIGNAL_PUBLIC_IPV4` together, or Signal does not start. Without them, the
+machine is always the entry.
+
+The claim rule: the account service can put a `signal` claim in a ticket. A Signal with `SIGNAL_ID`
+refuses a ticket with another `signal` claim (`authentication_required`, close 1008). A resume token
+keeps the claim. A ticket with the claim of this machine works whether this machine is the entry or not.
+Without `SIGNAL_ID`, Signal does not check the claim.
+
+The entry rule (`src/entry.ts`): Signal resolves `SIGNAL_ENTRY_HOST` (IPv4, all addresses) once before
+it listens, then every 30 seconds. An answer with `SIGNAL_PUBLIC_IPV4` makes this machine the entry.
+Two answers in a row without it end the entry. A failed lookup keeps the state. So the entry name must
+be DNS-only (not proxied): a proxied name never shows the address of a machine. While a machine is not
+the entry:
+
+- A ticket or resume token without a `signal` claim gets close 1013 and no error frame. The peer
+  connects again through the entry name. When the machine stops being the entry, it closes these
+  sockets (host, client and `ingress`) with 1013.
+- The GitHub route answers 503. The Slack, Telegram and generic webhook routes send the request to the
+  home that the account service names in the route-wake answer (`home`), and answer 503 when there is
+  none or it fails ([Ingress on any home](../docs/architecture/signal-restart.md#ingress-on-any-home)).
+- The Discord Gateway is stopped, and `/v1/discord/api` answers 503 (`unavailable`). The Gateway starts
+  again when the machine becomes the entry again.
+
+Set `TELEGRAM_WEBHOOK_ORIGIN` and the Slack, GitHub and webhook URLs to the entry name.
+
+On failover, the entry name moves. With it move the bots (Slack, Telegram, Discord, GitHub, webhooks), the
+`ingress` sockets, and the hosts and clients whose tickets have no `signal` claim. A peer whose ticket
+names a machine stays on that machine, and needs a new ticket to move.
+
+`/metrics` shows `openbot_remote_signal_entry{signal="<SIGNAL_ID>"}`: 1 while this machine is the entry,
+0 when it is not. Without the entry rule the metric is absent. The health routes answer 200 on both machines.
+
+## TURN relays
+
+`TURN_EXTRA_HOSTS` names other coturn servers, comma-separated, that use the same `TURN_SHARED_SECRET`
+and the same TURN ports. Signal then gives each host one relay: `TURN_HOST` or one of these. The host
+and all its clients get the same relay, and the hosts spread over the relays. A peer gets only one
+relay, because a browser allocates on each TURN server that it gets.
+
+Signal makes one real allocation on each relay every minute (`src/turn-relays.ts`). A relay that does
+not allocate, because it is full or does not answer, gets no new peers until it allocates again. When
+no relay allocates, Signal gives all of them. When a relay stops under a connected client, the client
+loses its path, opens a new Signal socket (`recoverPath` in `team-webrtc.ts`), gets the relay that
+Signal picks then, and restarts ICE. `/metrics` shows the last probe of each
+relay as `openbot_remote_turn_relay_available{host="<relay>"}`. `/health/turn` still reports only the
+relay of `TURN_HOST`; the Signal on the machine of each other relay reports that relay.
+
+Each allocation uses one UDP port of the relay range (`min-port` to `max-port` in
+`coturn/turnserver.conf`), also for a client that connects over TCP or TLS. So the range limits the
+allocations of one relay: 16384-65535 gives 49,152 ports, and `total-quota` (40,000) stays below it.
+A browser allocates for each network interface and for each TURN URL (UDP, TCP and TLS), on both
+peers, also when the connection does not use the relay. Production had about 4 allocations for each
+peer connection. When the relay is full, coturn refuses each new allocation with 486, and every
+connection that needs a relay fails. The `signal_capacity` analytics event shows the allocations of
+each relay every 5 minutes.
+
+Production uses `turn2.openbot.run` on the second Signal machine as the second relay; see
+[the deployment procedure](../docs/remote-session-deployment.md#second-signal-machine).
 
 Current hosts advertise `multiplex: true` and support independent device sessions at the same time.
 Reconnecting one session replaces only that session's Signal socket. Disconnecting or revoking one device

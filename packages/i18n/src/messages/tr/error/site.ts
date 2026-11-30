@@ -2,7 +2,6 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/site";
 
 export const messages = {
-  // Barındırılan site hataları.
   "error.site.absolutePath": "Mutlak bir site dizini yolu seçin.",
   "error.site.rootSymlink": "Barındırılan sitelerde sembolik bağlantılara izin verilmez.",
   "error.site.notDirectory": "Site kaynağı bir dizin olmalıdır.",
@@ -27,4 +26,18 @@ export const messages = {
   "error.site.fileType": "Bu dosya türüne izin verilmez: {path}",
   "error.site.fileOutsideRoot": "Site dosyaları kaynak kökünün içinde kalmalıdır: {path}",
   "error.site.fileTooLarge": "Bir dosya 1 MB sınırını aşıyor: {path}",
+  "error.site.serverLimit": {
+    one: "Bu sunucu {count} etkin site sınırına ulaştı. Başka bir site yayımlamak için bir siteyi silin veya daha fazla site içeren bir plana sahip bulut sunucusu kullanın.",
+    other:
+      "Bu sunucu {count} etkin site sınırına ulaştı. Başka bir site yayımlamak için bir siteyi silin veya daha fazla site içeren bir plana sahip bulut sunucusu kullanın.",
+  },
+  "error.site.sharedLimit":
+    "Hesabınızın planı olmayan sunucuları etkin sitelerini paylaşır ve hepsi kullanımda. Burada bir site yayımlamak için bu sunuculardan birindeki bir siteyi silin, lisansınıza kullanıcı ekleyin veya daha fazla site içeren bir plana sahip bir bulut sunucusu kullanın.",
+  "error.site.accountLimit":
+    "Hesabınız tüm sunucularında en fazla sayıda etkin siteye sahip: {count}. Başka bir site yayımlamak için bir siteyi silin.",
+  "error.site.unlinkedLimit": {
+    one: "Bu bilgisayar bir sunucu değil ve hesabı {count} etkin site sınırına ulaştı. Başka bir site yayımlamak için bir siteyi silin veya daha fazla site içeren bir plana sahip bulut sunucusu kullanın.",
+    other:
+      "Bu bilgisayar bir sunucu değil ve hesabı {count} etkin site sınırına ulaştı. Başka bir site yayımlamak için bir siteyi silin veya daha fazla site içeren bir plana sahip bulut sunucusu kullanın.",
+  },
 } as const satisfies PartialTranslation<typeof source>;

@@ -1,18 +1,21 @@
-import { attachmentReferenceIds, serializeAttachmentReference } from "@openbot/contracts/attachment-references";
+import {
+  attachmentReferenceIds,
+  removeAttachmentReferences,
+  serializeAttachmentReference,
+} from "@openbot/contracts/attachment-references";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import type { DraftAttachment } from "@openbot/contracts/ipc";
 import type { ComposerPasteResult, ComposerSelection } from "@openbot/ui/features/conversation/ComposerEditor";
 import { DRAFT_THREAD_ID } from "@openbot/ui/features/conversation/threads/thread-types";
 import { currentText } from "@openbot/ui/text";
 import { actionToast } from "../../../action-toast";
-import { EMPTY_DRAFT } from "../composer-draft";
+import { EMPTY_DRAFT, insertAtSelection, insertPastedText } from "../composer-draft";
 import { threadDraftKey } from "../conversation-keys";
 import { conversationRuntime } from "../conversation-runtime";
 import type { ComposerDraft, ConversationProps, ConversationThreads } from "../conversation-types";
-import { importPastedFiles } from "./composer-actions";
+import { importPastedFiles, type PastePreview, pastePreviewTracker } from "./composer-actions";
 import { currentConversationTarget } from "./composer-store";
 
-// Each member reads the interface language when it is called.
 const { t, errorMessage } = currentText();
 
 type Drafts = Record<string, ComposerDraft>;
@@ -21,14 +24,13 @@ export interface ThreadComposerActionsDeps {
   props: ConversationProps;
   threadDrafts: () => Drafts;
   setThreadDrafts: (update: (current: Drafts) => Drafts) => void;
+  pastePreviews: () => readonly PastePreview[];
+  setPastePreviews: (update: (current: readonly PastePreview[]) => readonly PastePreview[]) => void;
+  draftLocked?: ((key: string) => boolean) | undefined;
+  keepsAttachment?: ((id: string) => boolean) | undefined;
 }
 
-/**
- * The message box of the open side thread. Each file in it is a reference in the text, so the box
- * shows no file row. A thread takes files only on this computer: `agent-tasks-v1` carries text only.
- */
 export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
-  /** The thread draft that each import in progress goes to, by request id. A send waits for them. */
   const imports = new Map<string, { key: string; ended: Promise<void>; end: () => void }>();
 
   function trackImport(requestId: string, key: string): void {
@@ -39,7 +41,6 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     imports.set(requestId, { key, ended, end });
   }
 
-  /** Ends an import, and returns the key of its draft. */
   function releaseImport(requestId: string): string | undefined {
     const entry = imports.get(requestId);
     imports.delete(requestId);
@@ -47,22 +48,34 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     return entry?.key;
   }
 
-  /** The draft of the open side thread, or of the new thread tab. Undefined while the agent's own chat is open. */
+  async function importsEnded(key: string | undefined): Promise<void> {
+    for (;;) {
+      const pending = [...imports.values()].filter((entry) => entry.key === key).map((entry) => entry.ended);
+      if (!pending.length) return;
+      await Promise.all(pending);
+    }
+  }
+
   function openDraftKey(): string | undefined {
     const target = currentConversationTarget(deps.props);
     const open = deps.props.threads?.open;
     return target && open !== undefined ? threadDraftKey(target, open?.id ?? DRAFT_THREAD_ID) : undefined;
   }
 
+  function sideDraftKey(id: string): string | undefined {
+    const target = currentConversationTarget(deps.props);
+    return target ? threadDraftKey(target, id) : undefined;
+  }
+
   function draft(key: string): ComposerDraft {
     return deps.threadDrafts()[key] ?? EMPTY_DRAFT;
   }
 
-  /** An empty draft leaves the list, so the stored drafts keep only the boxes with content. */
   function updateDraft(key: string, update: (draft: ComposerDraft) => ComposerDraft): void {
+    if (deps.draftLocked?.(key)) return;
     deps.setThreadDrafts((current) => {
       const next = update(current[key] ?? EMPTY_DRAFT);
-      if (next.text || next.attachments.length > 0) return { ...current, [key]: next };
+      if (next.text || next.attachments.length > 0 || next.replyToMessageId) return { ...current, [key]: next };
       if (!(key in current)) return current;
       const { [key]: _removed, ...rest } = current;
       return rest;
@@ -71,20 +84,46 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
 
   function discard(attachments: readonly DraftAttachment[], serverId: string): void {
     for (const attachment of attachments)
-      void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, serverId);
+      if (!deps.keepsAttachment?.(attachment.id))
+        void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, serverId);
   }
 
+  let refusedInTask = false;
   function refuseFiles(): void {
+    if (refusedInTask) return;
+    refusedInTask = true;
+    queueMicrotask(() => {
+      refusedInTask = false;
+    });
     actionToast.error(t("conversation.threads.error.files"));
   }
 
-  /**
-   * Discards each file whose reference the user deleted. The box shows no file row, so such a file
-   * could not be removed, and it would still count toward the limit.
-   */
+  function rowImages(key: string): DraftAttachment[] {
+    return draft(key).attachments.filter((attachment) => attachment.kind === "image");
+  }
+
+  function pendingImages(key: string | undefined): readonly PastePreview[] {
+    return key ? deps.pastePreviews().filter((preview) => preview.draftKey === key) : [];
+  }
+
+  function removeAttachment(key: string | undefined, id: string): void {
+    const target = currentConversationTarget(deps.props);
+    if (!key || !target) return;
+    const removed = draft(key).attachments.filter((attachment) => attachment.id === id);
+    if (!removed.length) return;
+    updateDraft(key, (current) => ({
+      ...current,
+      text: removeAttachmentReferences(current.text, id),
+      attachments: current.attachments.filter((attachment) => attachment.id !== id),
+    }));
+    discard(removed, target.serverId);
+  }
+
   function dropUnreferenced(key: string, serverId: string): void {
     const referenced = attachmentReferenceIds(draft(key).text);
-    const unreferenced = draft(key).attachments.filter((attachment) => !referenced.has(attachment.id));
+    const unreferenced = draft(key).attachments.filter(
+      (attachment) => attachment.kind !== "image" && !referenced.has(attachment.id),
+    );
     if (!unreferenced.length) return;
     const ids = new Set(unreferenced.map((attachment) => attachment.id));
     updateDraft(key, (current) => ({
@@ -94,10 +133,6 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     discard(unreferenced, serverId);
   }
 
-  /**
-   * Takes an import from a drop or the file picker for the open thread. A thread on another computer
-   * refuses it, and the import then has no target. False when no thread takes the files.
-   */
   function claimImport(requestId: string, serverId: string): boolean {
     const key = openDraftKey();
     if (!key) return false;
@@ -110,10 +145,6 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     return true;
   }
 
-  /**
-   * Adds the files that fit the draft and puts their references at the selection, or at the end when
-   * the text changed since `before`. A message that would be too long keeps none of them.
-   */
   function addFiles(
     key: string,
     serverId: string,
@@ -130,28 +161,42 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     const references = accepted
       .map((attachment) => serializeAttachmentReference(attachment.name, attachment.id))
       .join(" ");
-    const current = draft(key).text;
-    const atSelection = at && current === at.before ? at.selection : undefined;
-    const text = atSelection
-      ? `${current.slice(0, atSelection.start)}${references}${current.slice(atSelection.end)}`
-      : [current, references].filter(Boolean).join(" ");
-    if (text.length > INPUT_LIMITS.messageText) {
+    const result = insertAtSelection(draft(key).text, references, at);
+    if (result.value.length > INPUT_LIMITS.messageText) {
       discard(accepted, serverId);
       actionToast.error(t("error.agent.messageTooLong"));
       return;
     }
-    updateDraft(key, (current) => ({ ...current, text, attachments: [...current.attachments, ...accepted] }));
-    return { value: text, caret: atSelection ? atSelection.start + references.length : text.length };
+    updateDraft(key, (current) => ({
+      ...current,
+      text: result.value,
+      attachments: [...current.attachments, ...accepted],
+    }));
+    return result;
+  }
+
+  function insertText(
+    key: string,
+    text: string,
+    at: { before: string; selection: ComposerSelection },
+  ): ComposerPasteResult | undefined {
+    const result = insertPastedText(draft(key).text, text, at);
+    if (result) updateDraft(key, (current) => ({ ...current, text: result.value }));
+    return result;
   }
 
   async function pasteFiles(
     files: ReadonlyArray<File | Promise<File>>,
     selection: ComposerSelection,
+    key = openDraftKey(),
+    text?: string,
   ): Promise<ComposerPasteResult | undefined> {
-    const key = openDraftKey();
     const target = currentConversationTarget(deps.props);
     if (!key || !target) return;
+    const fallback = (before: string) =>
+      text === undefined ? undefined : insertText(key, text, { before, selection });
     if (!deps.props.threads?.acceptsFiles) {
+      if (text !== undefined) return fallback(draft(key).text);
       refuseFiles();
       return;
     }
@@ -159,16 +204,20 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     const before = draft(key).text;
     const requestId = crypto.randomUUID();
     trackImport(requestId, key);
+    const previews = pastePreviewTracker(key, deps.setPastePreviews);
     try {
       const imported = await importPastedFiles(
         files,
         () => draft(key).attachments.length,
         (data) => conversationRuntime(deps.props).agent.importAttachmentData(data, target.serverId),
+        previews.onAccepted,
       );
-      return addFiles(key, target.serverId, imported, { before, selection });
+      return addFiles(key, target.serverId, imported, { before, selection }) ?? fallback(before);
     } catch (error) {
       actionToast.error(errorMessage(error, t("composer.error.keepAttachments")));
+      return fallback(before);
     } finally {
+      previews.stop();
       releaseImport(requestId);
     }
   }
@@ -177,37 +226,38 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     if (key) updateDraft(key, (current) => ({ ...current, text }));
   }
 
-  /**
-   * Sends the draft with the files that it still names, after each import of the draft ended. When the
-   * message went, the sent text leaves the draft and each file whose reference the user deleted is
-   * discarded. A file that came during the send stays.
-   */
-  async function send(threads: ConversationThreads, typed: string): Promise<boolean> {
-    // The first message of a new thread starts the thread and opens it, so the key is read before the send.
-    const key = openDraftKey();
-    for (;;) {
-      const pending = [...imports.values()].filter((entry) => entry.key === key).map((entry) => entry.ended);
-      if (!pending.length) break;
-      await Promise.all(pending);
-    }
-    // An import that ended put its reference in the draft after the user pressed Send.
-    const text = key ? draft(key).text.trim() : typed;
-    if (!text) return false;
+  function setReply(key: string | undefined, replyToMessageId: string | null): void {
+    if (key) updateDraft(key, (current) => ({ ...current, replyToMessageId }));
+  }
+
+  async function send(
+    threads: Pick<ConversationThreads, "onSend">,
+    typed: string,
+    key = openDraftKey(),
+  ): Promise<boolean> {
     const target = currentConversationTarget(deps.props);
+    await importsEnded(key);
+    const images = key ? rowImages(key) : [];
+    const typedText = key ? draft(key).text.trim() : typed;
+    const text = typedText || images.map((image) => serializeAttachmentReference(image.name, image.id)).join(" ");
+    if (!text) return false;
     const before = key ? draft(key).text : "";
     const attachments = key ? draft(key).attachments : [];
+    const replyToMessageId = key && deps.props.threads?.acceptsReplies ? draft(key).replyToMessageId : null;
     const referenced = attachmentReferenceIds(text);
+    for (const image of images) referenced.add(image.id);
     const sent = await threads.onSend(
       text,
       attachments.filter((attachment) => referenced.has(attachment.id)).map((attachment) => attachment.id),
+      replyToMessageId,
     );
     if (!sent || !key) return sent;
     const known = new Set(attachments.map((attachment) => attachment.id));
     updateDraft(key, (current) => ({
       ...current,
-      // A file that came during the send put its reference after the sent text.
       text: current.text.startsWith(before) ? current.text.slice(before.length).trimStart() : "",
       attachments: current.attachments.filter((attachment) => !known.has(attachment.id)),
+      replyToMessageId: current.replyToMessageId === replyToMessageId ? null : current.replyToMessageId,
     }));
     if (target)
       discard(
@@ -217,5 +267,20 @@ export function createThreadComposerActions(deps: ThreadComposerActionsDeps) {
     return sent;
   }
 
-  return { openDraftKey, draft, addFiles, pasteFiles, claimImport, releaseImport, setText, send };
+  return {
+    openDraftKey,
+    sideDraftKey,
+    draft,
+    rowImages,
+    pendingImages,
+    removeAttachment,
+    addFiles,
+    pasteFiles,
+    claimImport,
+    releaseImport,
+    importsEnded,
+    setText,
+    setReply,
+    send,
+  };
 }

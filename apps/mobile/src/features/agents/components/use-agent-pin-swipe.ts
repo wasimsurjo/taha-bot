@@ -11,6 +11,7 @@ import { useSharedValue } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 import { haptics } from "@/shared/lib/haptics";
 import { isAndroid } from "@/shared/lib/platform";
+import { END_X } from "@/shared/lib/text-direction";
 
 export const PIN_REVEAL_DISTANCE = 88;
 export const PIN_COMMIT_DISTANCE = 144;
@@ -24,6 +25,7 @@ export function useAgentPinSwipe(
   openingGesture: PanGesture,
   onPin: (withHaptic: boolean) => void,
   pinBlocked: boolean,
+  dragGesture?: PanGesture,
 ) {
   const swipeable = useRef<SwipeableMethods>(null);
   const restOffset = useSharedValue(0);
@@ -39,8 +41,9 @@ export function useAgentPinSwipe(
 
   const close = useCallback(() => swipeable.current?.close(), []);
   const restore = useCallback(() => {
-    if (restOffset.get() < 0) swipeable.current?.openRight();
-    else swipeable.current?.close();
+    if (restOffset.get() >= 0) swipeable.current?.close();
+    else if (END_X === 1) swipeable.current?.openRight();
+    else swipeable.current?.openLeft();
   }, [restOffset]);
 
   const pin = useCallback(
@@ -78,17 +81,11 @@ export function useAgentPinSwipe(
     }
   };
 
-  // Swipeable owns movement and settling. This simultaneous observer adds only
-  // the full-swipe threshold and resolves conflicts with the server drawer. It is a hook gesture
-  // because ReanimatedSwipeable relations accept only hook gestures. The memoized config keeps
-  // the gesture object stable, so its callbacks need the worklet directive.
   const config = useMemo<PanGestureConfig>(
     () => ({
       manualActivation: true,
-      enableTrackpadTwoFingerGesture: true,
-      // A closed row yields rightward movement to the drawer. An exposed row owns
-      // the same movement so it can close without opening the drawer.
       block: openingGesture,
+      requireToFail: dragGesture,
       onTouchesDown: (event) => {
         "worklet";
         if (active.get()) return;
@@ -107,7 +104,7 @@ export function useAgentPinSwipe(
           GestureStateManager.fail(event.handlerTag);
           return;
         }
-        const dx = touch.absoluteX - origin.get().x;
+        const dx = (touch.absoluteX - origin.get().x) * END_X;
         const dy = touch.absoluteY - origin.get().y;
         if (Math.abs(dy) > 10) GestureStateManager.fail(event.handlerTag);
         else if (dx < -10 || (restOffset.get() < 0 && dx > 10)) GestureStateManager.activate(event.handlerTag);
@@ -122,7 +119,7 @@ export function useAgentPinSwipe(
       },
       onUpdate: (event) => {
         "worklet";
-        const distance = Math.max(0, -(start.get() + event.translationX));
+        const distance = Math.max(0, -(start.get() + event.translationX * END_X));
         if (distance >= PIN_COMMIT_DISTANCE && !armed.get()) {
           armed.set(true);
           if (!pinBlocked && !feedbackPlayed.get()) {
@@ -143,46 +140,58 @@ export function useAgentPinSwipe(
         if (event.canceled && !committing.get()) scheduleOnRN(restore);
       },
     }),
-    [active, armed, committing, feedbackPlayed, openingGesture, origin, pin, pinBlocked, restOffset, restore, start],
+    [
+      active,
+      armed,
+      committing,
+      dragGesture,
+      feedbackPlayed,
+      openingGesture,
+      origin,
+      pin,
+      pinBlocked,
+      restOffset,
+      restore,
+      start,
+    ],
   );
   const gesture = usePanGesture(config);
 
-  // On Android the swipe takes a drag that moves 10 points sideways, also while the list scrolls, and
-  // then the list stops. The swipe waits for this guard to fail, and the guard fails only when the drag
-  // moves sideways before it moves down or up. It never activates, so a vertical drag stays with the list.
   const guardOrigin = useSharedValue({ x: 0, y: 0 });
+  const guardVertical = useSharedValue(false);
   const guardConfig = useMemo<PanGestureConfig>(
     () => ({
       manualActivation: true,
       onTouchesDown: (event) => {
         "worklet";
         const touch = event.allTouches[0];
-        if (touch) guardOrigin.set({ x: touch.absoluteX, y: touch.absoluteY });
+        if (!touch || event.numberOfTouches > 1) return;
+        guardOrigin.set({ x: touch.absoluteX, y: touch.absoluteY });
+        guardVertical.set(false);
       },
       onTouchesMove: (event) => {
         "worklet";
         const touch = event.allTouches[0];
-        if (!touch) return;
+        if (!touch || guardVertical.get()) return;
         const dx = Math.abs(touch.absoluteX - guardOrigin.get().x);
         const dy = Math.abs(touch.absoluteY - guardOrigin.get().y);
         if (dx > 10 && dx > dy) GestureStateManager.fail(event.handlerTag);
+        else if (dy > 10) guardVertical.set(true);
       },
     }),
-    [guardOrigin],
+    [guardOrigin, guardVertical],
   );
   const scrollGuard = usePanGesture(guardConfig);
   const guardedGesture = useSimultaneousGestures(gesture, scrollGuard);
   const swipeRequires = useMemo(
-    () => (isAndroid ? [openingGesture, scrollGuard] : openingGesture),
-    [openingGesture, scrollGuard],
+    () => [openingGesture, ...(isAndroid ? [scrollGuard] : []), ...(dragGesture ? [dragGesture] : [])],
+    [openingGesture, scrollGuard, dragGesture],
   );
 
   return {
     close,
     gesture,
-    /** The gesture of the row's detector: on Android with the scroll guard. */
     detectorGesture: isAndroid ? guardedGesture : gesture,
-    /** What the swipe waits for: the drawer, and on Android the scroll guard. */
     swipeRequires,
     onClose,
     onWillClose,

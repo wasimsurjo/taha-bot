@@ -7,6 +7,8 @@ export const messages = {
   "mcp.connect.notConnected": "Nie połączono",
   "mcp.connect.close": "Zamknij łączenie: {name}",
   "mcp.connect.getKey": "Uzyskaj klucz",
+  "mcp.connect.useKey": "Użyj klucza API zamiast tego",
+  "mcp.connect.useSignIn": "Zaloguj się zamiast tego",
   "mcp.connect.keyDescription":
     "Wklej dane uwierzytelniające z konta {name}. OpenBot połączy się za ich pomocą i przechowa je na: {host}.",
   "mcp.connect.thisComputer": "ten komputer",
@@ -26,7 +28,10 @@ export const messages = {
   "mcp.signIn.waiting": "Oczekiwanie na przeglądarkę…",
   "mcp.signIn.continue": "Przejdź do {name}",
   "mcp.signIn.pageDescription": "Ta strona jest otwarta w przeglądarce na: {host}. Zaloguj się tutaj.",
-  "mcp.server.loadFailed": "Nie udało się wczytać serwerów MCP.",
+  "mcp.signIn.copyHint": "Jeśli strona się nie wczytuje, skopiuj link i otwórz go w innej przeglądarce.",
+  "mcp.signIn.copyLink": "Kopiuj link",
+  "mcp.signIn.pasteHint":
+    "Jeśli logujesz się na innym urządzeniu, skopiuj na końcu adres z jego przeglądarki i wklej go tutaj.",
   "mcp.test.connected": {
     one: "Połączono · {count} narzędzie",
     few: "Połączono · {count} narzędzia",
@@ -40,12 +45,14 @@ export const messages = {
   "mcp.status.signedIn": "Zalogowano",
   "mcp.status.signingIn": "Logowanie…",
   "mcp.status.signInNeeded": "Wymaga logowania",
+  "mcp.status.signInAppNeeded": "Wymaga aplikacji logowania",
   "mcp.status.refused": "Odmowa",
   "mcp.status.checkUrl": "Sprawdź URL",
   "mcp.status.noAnswer": "Brak odpowiedzi",
   "mcp.status.didNotStart": "Nie uruchomił się",
   "mcp.status.unreachable": "Nieosiągalny",
-  "mcp.server.providerLimitNote": "Tylko Claude: serwer z katalogiem roboczym nie jest przekazywany innym dostawcom.",
+  "mcp.server.providerLimitNote":
+    "Tylko Claude i Codex: serwer z katalogiem roboczym nie jest przekazywany innym dostawcom.",
   "mcp.server.runtimeDownloading":
     "Pobieranie środowiska uruchomieniowego dla serwerów STDIO. Serwer może się nie uruchomić, dopóki pobieranie się nie zakończy.",
   "mcp.server.runtimeDownloadingProgress":
@@ -56,12 +63,6 @@ export const messages = {
   "mcp.panel.noAnswer": "Ten serwer nie odpowiedział.",
   "mcp.panel.connectTitle": "Połącz z własnym MCP",
   "mcp.panel.editTitle": "Edytuj serwer MCP",
-  "mcp.panel.changesNotSaved": "Zmiany nie zostały zapisane",
-  "mcp.panel.title": "Serwery MCP",
-  "mcp.panel.description":
-    "Serwery Model Context Protocol dają agentom tego serwera dodatkowe narzędzia. Agenci Claude i Codex otrzymują tylko serwery z tej listy; agenci OpenCode i Grok mogą też uruchamiać serwery z własnych plików konfiguracyjnych.",
-  "mcp.panel.connectCustom": "Połącz własny MCP",
-  "mcp.panel.empty": "Brak serwerów MCP.",
   "mcp.panel.enable": "Włącz {name}",
   "mcp.panel.detailsTitle": "Szczegóły",
   "mcp.panel.detailsDescription": "Nazwij ten serwer i wybierz, jak OpenBot ma się z nim łączyć.",
@@ -87,7 +88,7 @@ export const messages = {
   "mcp.panel.removePassthroughVariable": "Usuń przekazywaną zmienną {position}",
   "mcp.panel.workingDirectory": "Katalog roboczy",
   "mcp.panel.workingDirectoryDescription":
-    "Agenci Claude i test połączenia uruchamiają serwer tutaj. Zostaw puste, aby przekazać ten serwer każdemu dostawcy: żaden inny dostawca nie może ustawić katalogu, więc pomija serwer, który go wskazuje.",
+    "Agenci Claude i Codex oraz test połączenia uruchamiają serwer tutaj. Zostaw puste, aby przekazać ten serwer każdemu dostawcy: inni dostawcy nie mogą ustawić katalogu, więc pomijają serwer, który go wskazuje.",
   "mcp.panel.endpointTitle": "Endpoint",
   "mcp.panel.endpointDescription": "Każdy dostawca może używać serwera MCP przez HTTP.",
   "mcp.panel.serverUrl": "URL serwera",
@@ -103,17 +104,11 @@ export const messages = {
     "Łączy się raz z tymi ustawieniami i pokazuje oferowane narzędzia. Nic nie jest zapisywane ani przechowywane.",
   "mcp.panel.testConnection": "Testuj połączenie",
   "mcp.panel.notTested": "Jeszcze nie przetestowano.",
-  "mcp.panel.removeTitle": "Usunąć {name}?",
-  "mcp.panel.removeDescription":
-    "Jego narzędzia przestaną być dostępne dla agentów tego serwera. Konfiguracja nie zostanie zachowana.",
-  "mcp.panel.removeConfirm": "Usuń serwer MCP",
-  "mcp.panel.actionsFor": "Akcje: {name}",
-  "mcp.panel.testUnavailable": "Tego serwera nie można tutaj przetestować.",
   "mcp.panel.signIn": "Zaloguj się",
   "mcp.panel.signOut": "Wyloguj się",
   "mcp.panel.cancelSignIn": "Anuluj logowanie",
+  "mcp.panel.useAddress": "Użyj tego adresu",
   "mcp.panel.signInTo": "Zaloguj się do {name}",
-  "mcp.panel.cancelSignInTo": "Anuluj logowanie do {name}",
   "mcp.panel.signInWaiting": {
     one: "Dokończ logowanie w przeglądarce. OpenBot przestanie czekać po {count} minucie.",
     few: "Dokończ logowanie w przeglądarce. OpenBot przestanie czekać po {count} minutach.",
@@ -152,12 +147,13 @@ export const messages = {
   "mcp.panel.appSaved": "Aplikacja zapisana. Zaloguj się, aby jej użyć.",
   "mcp.panel.appRemoved": "Aplikacja usunięta.",
   "mcp.signIn.relayDescription":
-    "Sprawdź, czy strona logowania jest na {page}, a potem otwórz ją w przeglądarce. Gdy skończysz, OpenBot wyśle logowanie do {host}.",
+    "Zaloguj się na {page} w przeglądarce. Gdy skończysz, OpenBot wyśle logowanie do {host}.",
   "mcp.signIn.relayOpenDescription":
-    "Otwórz stronę logowania {page} w swojej przeglądarce. Gdy skończysz, wklej tutaj wyświetlany adres. OpenBot wyśle wtedy logowanie do {host}.",
+    "Zaloguj się na {page} w przeglądarce. Gdy skończysz, wklej tutaj wyświetlany adres. OpenBot wyśle wtedy logowanie do {host}.",
   "mcp.signIn.relayDeviceDescription":
-    "Sprawdź, czy strona logowania jest na {page}, a potem otwórz ją w przeglądarce i zakończ tam logowanie. {host} sam wykryje logowanie.",
+    "Zaloguj się na {page} w przeglądarce i zakończ tam logowanie. {host} sam wykryje logowanie.",
   "mcp.signIn.relayOpen": "Otwórz stronę logowania",
+  "mcp.signIn.relayCopy": "Kopiuj link",
   "mcp.signIn.relayPasteHint": "Jeśli przeglądarka nie wróci do OpenBot, skopiuj wyświetlany adres i wklej go tutaj.",
   "mcp.signIn.relayPasteRequired":
     "OpenBot nie może sam odebrać logowania z przeglądarki. Gdy skończysz, skopiuj wyświetlany adres i wklej go tutaj.",

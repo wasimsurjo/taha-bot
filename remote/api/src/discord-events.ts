@@ -1,13 +1,8 @@
-// What Signal keeps from the OpenBot Discord bot's Gateway, and how it turns a Gateway event into a
-// delivery for a host. Everything here is pure and in memory: the Gateway adapter
-// (`./discord-gateway.ts`) gives it the events and does the actions it returns.
-//
-// Signal keeps only the names and the channel-to-guild map of the guilds that the bot is in, and
-// the pending button presses. It keeps no message.
-
 import {
   DISCORD_ATTACHMENTS_LIMIT,
   DISCORD_CUSTOM_ID_PREFIX,
+  DISCORD_EMBED_TEXT_LIMIT,
+  DISCORD_EMBEDS_LIMIT,
   DISCORD_QUOTE_TEXT_LIMIT,
   DISCORD_ROLES_LIMIT,
   type DiscordDelivery,
@@ -23,10 +18,8 @@ import {
   MessageReferenceType,
 } from "discord-api-types/v10";
 
-/** The text of the one reply to a direct message. */
 export const DISCORD_DIRECT_MESSAGE_REPLY = "OpenBot answers in Discord servers. Mention @OpenBot in a server channel.";
 
-/** Discord accepts follow-ups with an interaction token for 15 minutes. */
 const INTERACTION_TOKEN_TTL_MILLISECONDS = 15 * 60_000;
 const MAXIMUM_INTERACTIONS = 10_000;
 const DIRECT_REPLY_INTERVAL_MILLISECONDS = 60 * 60_000;
@@ -41,17 +34,34 @@ type DiscordAttachmentData = {
   url: string;
 };
 
-/** The text and files of a message, and of a forwarded message in `message_snapshots`. */
+type DiscordEmbedData = {
+  title?: string | undefined;
+  description?: string | undefined;
+  url?: string | undefined;
+  author?: { name?: string | undefined; url?: string | undefined } | undefined;
+  fields?: { name: string; value: string }[] | undefined;
+  footer?: { text?: string | undefined } | undefined;
+  image?: { url?: string | undefined } | undefined;
+  thumbnail?: { url?: string | undefined } | undefined;
+  video?: { url?: string | undefined } | undefined;
+};
+
 type DiscordBodyData = {
   content?: string | undefined;
   attachments?: DiscordAttachmentData[] | undefined;
+  embeds?: DiscordEmbedData[] | undefined;
   message_reference?: { type?: number | undefined; message_id?: string | undefined } | undefined;
   message_snapshots?:
-    | { message: { content?: string | undefined; attachments?: DiscordAttachmentData[] | undefined } }[]
+    | {
+        message: {
+          content?: string | undefined;
+          attachments?: DiscordAttachmentData[] | undefined;
+          embeds?: DiscordEmbedData[] | undefined;
+        };
+      }[]
     | undefined;
 };
 
-/** The fields of a Gateway or REST message that Signal reads. */
 export interface DiscordMessageData {
   id: string;
   channel_id: string;
@@ -62,6 +72,7 @@ export interface DiscordMessageData {
   author: { id: string; username: string; global_name?: string | null; bot?: boolean };
   member?: { nick?: string | null; roles?: string[] };
   mentions: { id: string }[];
+  mention_roles?: string[];
   message_reference?: { type?: number; message_id?: string };
   referenced_message?:
     | (DiscordBodyData & {
@@ -73,22 +84,18 @@ export interface DiscordMessageData {
   attachments: DiscordAttachmentData[];
 }
 
-/** What the Gateway adapter does for one event. */
 export type DiscordAction =
   | { type: "deliver"; guildId: string; delivery: DiscordDelivery }
-  // Acknowledge a button press at once, as a deferred update: Discord waits 3 seconds.
   | { type: "acknowledge"; interactionId: string; interactionToken: string }
   | { type: "direct-reply"; channelId: string }
-  // The Gateway listed every guild of the bot: the account service drops the links of the others.
   | { type: "reconcile" };
 
-interface StoredInteraction {
+export interface StoredInteraction {
   token: string;
   guildId: string;
   expiresAt: number;
 }
 
-/** The display name of a message author: the guild nickname, the global name, or the user name. */
 export function discordAuthorName(message: {
   author: { username: string; global_name?: string | null | undefined };
   member?: { nick?: string | null | undefined } | undefined;
@@ -96,19 +103,24 @@ export function discordAuthorName(message: {
   return message.member?.nick ?? message.author.global_name ?? message.author.username;
 }
 
-/** Removes each mention of the bot user: a host does not know the bot user ID. */
-function stripBotMention(content: string, botUserId: string | null): string {
-  if (!botUserId) return content.trim();
-  return content.split(`<@${botUserId}>`).join("").split(`<@!${botUserId}>`).join("").trim();
+function stripBotMention(content: string, botUserId: string | null, botRoleId: string | null = null): string {
+  const mentions = [
+    ...(botUserId ? [`<@${botUserId}>`, `<@!${botUserId}>`] : []),
+    ...(botRoleId ? [`<@&${botRoleId}>`] : []),
+  ];
+  return mentions.reduce((text, mention) => text.split(mention).join(""), content).trim();
 }
 
-/**
- * The delivery for one guild message, or null when the host must not receive it: a bot or webhook
- * wrote it, or it does not mention the bot.
- */
-function normalizeGuildMessage(message: DiscordMessageData, botUserId: string): DiscordInboundMessage | null {
+function normalizeGuildMessage(
+  message: DiscordMessageData,
+  botUserId: string,
+  botRoleId: string | null,
+): DiscordInboundMessage | null {
   if (!message.guild_id || message.author.bot === true || message.webhook_id) return null;
-  if (!message.mentions.some((user) => user.id === botUserId)) return null;
+  const mentioned =
+    message.mentions.some((user) => user.id === botUserId) ||
+    (botRoleId !== null && (message.mention_roles ?? []).includes(botRoleId));
+  if (!mentioned) return null;
   const reference = message.message_reference;
   let replyTo: DiscordInboundMessage["replyTo"] = null;
   const repliedId = message.referenced_message?.id ?? reference?.message_id;
@@ -119,7 +131,7 @@ function normalizeGuildMessage(message: DiscordMessageData, botUserId: string): 
       messageId: repliedId,
       authorIsBot,
       rootId: authorIsBot ? (referenced?.message_reference?.message_id ?? null) : null,
-      quote: authorIsBot || !referenced ? null : quoteOf(referenced, botUserId),
+      quote: authorIsBot || !referenced ? null : quoteOf(referenced, botUserId, botRoleId),
     };
   }
   return {
@@ -128,14 +140,13 @@ function normalizeGuildMessage(message: DiscordMessageData, botUserId: string): 
     authorId: message.author.id,
     authorName: discordAuthorName(message),
     authorRoleIds: message.member?.roles?.slice(0, DISCORD_ROLES_LIMIT) ?? null,
-    content: stripBotMention(message.content, botUserId),
+    content: stripBotMention(message.content, botUserId, botRoleId),
     replyTo,
     attachments: attachmentsOf(message.attachments),
     sentAt: message.timestamp,
   };
 }
 
-/** The attachments on Discord's CDN, up to Discord's limit. */
 function attachmentsOf(list: DiscordAttachmentData[]): DiscordInboundAttachment[] {
   const attachments: DiscordInboundAttachment[] = [];
   for (const attachment of list) {
@@ -152,40 +163,72 @@ function attachmentsOf(list: DiscordAttachmentData[]): DiscordInboundAttachment[
   return attachments;
 }
 
-/**
- * The text and files of a message. A forward has none of its own: Discord gives the forwarded
- * message's in its snapshot.
- */
+function embedsOf(list: DiscordEmbedData[]): string[] {
+  const embeds: string[] = [];
+  let remaining = DISCORD_EMBED_TEXT_LIMIT;
+  for (const embed of list.slice(0, DISCORD_EMBEDS_LIMIT)) {
+    if (remaining <= 0) break;
+    const fields = (embed.fields ?? []).map((field) =>
+      [embedPart(field.name), embedPart(field.value)].filter(Boolean).join(": "),
+    );
+    const text = [
+      labelled("Author", embed.author?.name),
+      embedPart(embed.title),
+      labelled("Link", embed.url),
+      embedPart(embed.description),
+      ...fields,
+      labelled("Footer", embed.footer?.text),
+      labelled("Image", embed.image?.url),
+      labelled("Thumbnail", embed.thumbnail?.url),
+      labelled("Video", embed.video?.url),
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (!text) continue;
+    embeds.push(text.slice(0, remaining));
+    remaining -= text.length;
+  }
+  return embeds;
+}
+
+function embedPart(value: string | undefined): string {
+  return (value ?? "").replaceAll("\u200b", "").trim();
+}
+
+function labelled(label: string, value: string | undefined): string {
+  const part = embedPart(value);
+  return part ? `${label}: ${part}` : "";
+}
+
 export function messageBody(
   message: DiscordBodyData,
   botUserId: string | null,
-): { content: string; attachments: DiscordInboundAttachment[]; forwarded: boolean } {
+  botRoleId: string | null = null,
+): { content: string; attachments: DiscordInboundAttachment[]; embeds: string[]; forwarded: boolean } {
   const forwarded = message.message_reference?.type === MessageReferenceType.Forward;
   const body = forwarded ? (message.message_snapshots?.[0]?.message ?? {}) : message;
   return {
-    content: stripBotMention(body.content ?? "", botUserId),
+    content: stripBotMention(body.content ?? "", botUserId, botRoleId),
     attachments: attachmentsOf(body.attachments ?? []),
+    embeds: embedsOf(body.embeds ?? []),
     forwarded,
   };
 }
 
-/**
- * The replied-to message of a person, or null when Discord gave neither text nor attachments:
- * without the Message Content intent, Discord gives them only for a message that mentions the bot.
- * A forward is kept without them, so that the host can say that its content is not available.
- */
 function quoteOf(
   referenced: NonNullable<DiscordMessageData["referenced_message"]>,
   botUserId: string,
+  botRoleId: string | null,
 ): DiscordInboundQuote | null {
-  const { content, attachments, forwarded } = messageBody(referenced, botUserId);
-  if ((!content && attachments.length === 0 && !forwarded) || !referenced.timestamp) return null;
+  const { content, attachments, embeds, forwarded } = messageBody(referenced, botUserId, botRoleId);
+  if ((!content && attachments.length === 0 && embeds.length === 0 && !forwarded) || !referenced.timestamp) return null;
   return {
     authorId: referenced.author.id,
     authorName: referenced.author.global_name ?? referenced.author.username ?? referenced.author.id,
     content: content.slice(0, DISCORD_QUOTE_TEXT_LIMIT),
     sentAt: referenced.timestamp,
     attachments,
+    embeds,
     forwarded,
   };
 }
@@ -199,49 +242,77 @@ function isDiscordCdnUrl(value: string): boolean {
   }
 }
 
+export interface DiscordStateExport {
+  applicationId: string | null;
+  botUserId: string | null;
+  guilds: [string, string][];
+  shardGuilds: [number, string[]][];
+  shardCount: number | null;
+  channels: [string, { guildId: string; name: string }][];
+  botRoles: [string, string][];
+  interactions: [string, StoredInteraction][];
+  directReplies: [string, number][];
+}
+
 export class DiscordState {
   readonly #configuredApplicationId: string;
   #applicationId: string | null = null;
   #botUserId: string | null = null;
-  // Guild ID to name, for each guild that the bot is in.
   readonly #guilds = new Map<string, string>();
-  // The guilds that the bot is in, for each Gateway shard, from that shard's READY on. Discord puts a
-  // guild on shard `(guild_id >> 22) % shard count`.
   readonly #shardGuilds = new Map<number, Set<string>>();
   #shardCount: number | null = null;
-  // The shards whose connection closed. Their guilds can be stale until the shard resumes, when the
-  // Gateway sends the missed events, or until its next READY.
   readonly #closedShards = new Set<number>();
-  // Channel or thread ID to its guild and name.
   readonly #channels = new Map<string, { guildId: string; name: string }>();
+  readonly #botRoles = new Map<string, string>();
   readonly #interactions = new Map<string, StoredInteraction>();
-  // User ID to the time of the last reply to a direct message from that user.
   readonly #directReplies = new Map<string, number>();
 
   constructor(applicationId: string) {
     this.#configuredApplicationId = applicationId;
   }
 
-  /** Whether the bot is in the guild, or null before the READY of every shard. */
+  export(now = Date.now()): DiscordStateExport {
+    return {
+      applicationId: this.#applicationId,
+      botUserId: this.#botUserId,
+      guilds: [...this.#guilds],
+      shardGuilds: [...this.#shardGuilds].map(([shard, guilds]) => [shard, [...guilds]]),
+      shardCount: this.#shardCount,
+      channels: [...this.#channels],
+      botRoles: [...this.#botRoles],
+      interactions: [...this.#interactions].filter(([, stored]) => stored.expiresAt > now),
+      directReplies: [...this.#directReplies],
+    };
+  }
+
+  load(state: DiscordStateExport): void {
+    this.#applicationId = state.applicationId;
+    this.#botUserId = state.botUserId;
+    for (const [key, value] of state.guilds) this.#guilds.set(key, value);
+    for (const [shard, guilds] of state.shardGuilds) this.#shardGuilds.set(shard, new Set(guilds));
+    this.#shardCount = state.shardCount;
+    for (const [key, value] of state.channels) this.#channels.set(key, value);
+    for (const [key, value] of state.botRoles) this.#botRoles.set(key, value);
+    for (const [key, value] of state.interactions) this.#interactions.set(key, value);
+    for (const [key, value] of state.directReplies) this.#directReplies.set(key, value);
+  }
+
   isMember(guildId: string): boolean | null {
     return this.memberGuildIds() === null
       ? null
       : (this.#shardGuilds.get(this.#shardOf(guildId))?.has(guildId) ?? false);
   }
 
-  /** Every guild that the bot is in, or null before the READY of every shard and while one is closed. */
   memberGuildIds(): string[] | null {
     const count = this.#shardCount;
     if (count === null || this.#shardGuilds.size < count || this.#closedShards.size > 0) return null;
     return [...this.#shardGuilds.values()].flatMap((guilds) => [...guilds]);
   }
 
-  /** A shard's connection closed: its guilds are not known until it resumes or is ready again. */
   shardClosed(shard: number): void {
     this.#closedShards.add(shard);
   }
 
-  /** A shard resumed: the Gateway sent the events it missed, so its guilds are current again. */
   shardResumed(shard: number): DiscordAction[] {
     this.#closedShards.delete(shard);
     return this.memberGuildIds() === null ? [] : [{ type: "reconcile" }];
@@ -255,21 +326,27 @@ export class DiscordState {
     return this.#botUserId;
   }
 
-  /** The application ID from the Gateway, or the configured one before READY. */
   get applicationId(): string {
     return this.#applicationId ?? this.#configuredApplicationId;
+  }
+
+  botRoleId(guildId: string): string | null {
+    return this.#botRoles.get(guildId) ?? null;
+  }
+
+  #rememberRole(guildId: string, role: { id: string; tags?: { bot_id?: string } | undefined }): void {
+    if (role.tags?.bot_id === (this.#botUserId ?? this.applicationId)) this.#botRoles.set(guildId, role.id);
+    else if (this.#botRoles.get(guildId) === role.id) this.#botRoles.delete(guildId);
   }
 
   channel(channelId: string): { guildId: string; name: string } | null {
     return this.#channels.get(channelId) ?? null;
   }
 
-  /** Keeps a channel that a REST call found, for a guild that the bot is in. */
   rememberChannel(channelId: string, guildId: string, name: string): void {
     if (this.#guilds.has(guildId)) this.#channels.set(channelId, { guildId, name });
   }
 
-  /** The token of a button press in the guild that Discord still accepts, or null. */
   interactionToken(interactionId: string, guildId: string, now = Date.now()): string | null {
     const stored = this.#interactions.get(interactionId);
     if (!stored || stored.guildId !== guildId || stored.expiresAt <= now) return null;
@@ -283,8 +360,10 @@ export class DiscordState {
         this.#applicationId = payload.d.application.id;
         {
           const [shard, count] = payload.d.shard ?? [0, 1];
-          // A new session of a shard lists its guilds again; a guild that it does not list was left.
-          if (this.#shardCount !== count) this.#shardGuilds.clear();
+          if (this.#shardCount !== count) {
+            this.#shardGuilds.clear();
+            this.#closedShards.clear();
+          }
           this.#shardCount = count;
           this.#shardGuilds.set(shard, new Set(payload.d.guilds.map((guild) => guild.id)));
           this.#closedShards.delete(shard);
@@ -295,6 +374,7 @@ export class DiscordState {
         const guild = payload.d;
         this.#guilds.set(guild.id, guild.name);
         if (this.#shardCount !== null) this.#shardGuilds.get(this.#shardOf(guild.id))?.add(guild.id);
+        for (const role of guild.roles ?? []) this.#rememberRole(guild.id, role);
         if (payload.t === GatewayDispatchEvents.GuildCreate) {
           for (const channel of [...(payload.d.channels ?? []), ...(payload.d.threads ?? [])]) {
             this.#channels.set(channel.id, { guildId: guild.id, name: channel.name ?? "" });
@@ -303,11 +383,17 @@ export class DiscordState {
         return [];
       }
       case GatewayDispatchEvents.GuildDelete: {
-        // An outage makes a guild unavailable. Only a removal ends the guild's connection.
         if (payload.d.unavailable === true) return [];
         this.#forgetGuild(payload.d.id);
         return [{ type: "deliver", guildId: payload.d.id, delivery: { kind: "removed" } }];
       }
+      case GatewayDispatchEvents.GuildRoleCreate:
+      case GatewayDispatchEvents.GuildRoleUpdate:
+        this.#rememberRole(payload.d.guild_id, payload.d.role);
+        return [];
+      case GatewayDispatchEvents.GuildRoleDelete:
+        if (this.#botRoles.get(payload.d.guild_id) === payload.d.role_id) this.#botRoles.delete(payload.d.guild_id);
+        return [];
       case GatewayDispatchEvents.ChannelCreate:
       case GatewayDispatchEvents.ChannelUpdate:
       case GatewayDispatchEvents.ThreadCreate:
@@ -339,7 +425,7 @@ export class DiscordState {
   #message(message: DiscordMessageData, now: number): DiscordAction[] {
     if (!message.guild_id) return this.#directMessage(message, now);
     if (!this.#botUserId) return [];
-    const normalized = normalizeGuildMessage(message, this.#botUserId);
+    const normalized = normalizeGuildMessage(message, this.#botUserId, this.botRoleId(message.guild_id));
     return normalized
       ? [{ type: "deliver", guildId: message.guild_id, delivery: { kind: "message", message: normalized } }]
       : [];
@@ -401,6 +487,7 @@ export class DiscordState {
 
   #forgetGuild(guildId: string): void {
     this.#guilds.delete(guildId);
+    this.#botRoles.delete(guildId);
     if (this.#shardCount !== null) this.#shardGuilds.get(this.#shardOf(guildId))?.delete(guildId);
     for (const [channelId, channel] of this.#channels) {
       if (channel.guildId === guildId) this.#channels.delete(channelId);

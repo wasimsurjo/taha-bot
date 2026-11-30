@@ -21,7 +21,14 @@ export const Route = createFileRoute("/v1/team-auth/redeem")({
               body.serverId,
               requestSourceIp(request),
             );
-            return user ? json(user) : apiError(401, "invalid_team_ticket", "The team ticket is invalid or expired.");
+            if (!user) return apiError(401, "invalid_team_ticket", "The team ticket is invalid or expired.");
+            return json({
+              id: user.id,
+              email: user.email,
+              name: user.name,
+              avatarUrl: user.avatarUrl,
+              chatColor: user.chatColor,
+            });
           }),
           (error) => {
             if (error instanceof SyntaxError) {

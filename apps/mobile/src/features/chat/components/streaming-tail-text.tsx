@@ -1,4 +1,3 @@
-import { Typography } from "heroui-native";
 import {
   createContext,
   memo,
@@ -9,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { TextStyle } from "react-native";
+import { Text, type TextStyle } from "react-native";
 import Animated, {
   cancelAnimation,
   Easing,
@@ -22,16 +21,14 @@ import Animated, {
 import { scheduleOnRN } from "react-native-worklets";
 import { isAndroid } from "@/shared/lib/platform";
 import { createStreamRevealPool, streamRevealWindow } from "../model/stream-reveal-pool";
+import { CHAT_TEXT_STYLES, type ChatTextType } from "./chat-text-styles";
 
-const AnimatedTypography = Animated.createAnimatedComponent(Typography);
 const RevealContext = createContext<ReturnType<typeof createStreamRevealPool> | null>(null);
 const REVEAL_TIMING = {
   duration: 150,
   easing: Easing.bezier(0.23, 1, 0.32, 1),
   reduceMotion: ReduceMotion.System,
 };
-// A nested text has no native view on Android, so each frame of a word's fade lays out and draws
-// its whole paragraph again, and the paragraph flickers. There each word shows at once.
 const WORD_FADE = !isAndroid;
 
 export function StreamRevealProvider({ children }: PropsWithChildren) {
@@ -42,7 +39,7 @@ export function StreamRevealProvider({ children }: PropsWithChildren) {
 
 interface TextProps {
   text: string;
-  type: "body" | "body-sm" | "h4" | "h5";
+  type: ChatTextType;
   style: TextStyle;
 }
 
@@ -57,20 +54,13 @@ function FadingWord({ text, type, style, onDone }: TextProps & { onDone: () => v
     );
     return () => cancelAnimation(progress);
   }, [onDone, progress]);
-  // Nested native text uses color; view opacity would break inline text layout.
   const revealStyle = useAnimatedStyle(() => ({
     color: interpolateColor(progress.get(), [0, 1], ["transparent", color]),
-    // A zero-offset text shadow supplies a small soft edge without wrapping
-    // inline text in views or blurring the already readable paragraph.
     textShadowColor: interpolateColor(progress.get(), [0, 0.2, 1], ["transparent", color, "transparent"]),
     textShadowOffset: { width: 0, height: 0 },
     textShadowRadius: 2 * (1 - progress.get()),
   }));
-  return (
-    <AnimatedTypography type={type} style={[style, revealStyle]}>
-      {text}
-    </AnimatedTypography>
-  );
+  return <Animated.Text style={[CHAT_TEXT_STYLES[type], style, revealStyle]}>{text}</Animated.Text>;
 }
 
 function useRevealSlot(enabled: boolean) {
@@ -109,11 +99,7 @@ const RevealedWord = memo(function RevealedWord({
   }, [phase, end, onSettled]);
   if (phase === "done") return props.text;
   if (phase === "waiting")
-    return (
-      <Typography type={props.type} style={[props.style, { color: "transparent" }]}>
-        {props.text}
-      </Typography>
-    );
+    return <Text style={[CHAT_TEXT_STYLES[props.type], props.style, { color: "transparent" }]}>{props.text}</Text>;
   return <FadingWord {...props} onDone={onDone} />;
 });
 
@@ -133,7 +119,6 @@ export function StreamingBlock({ children, enabled }: PropsWithChildren<{ enable
     return () => cancelAnimation(opacity);
   }, [phase, opacity, onDone]);
   const style = useAnimatedStyle(() => ({ opacity: opacity.get() }));
-  // Keep native scroll views mounted when the reveal finishes or streaming stops.
   return <Animated.View style={style}>{children}</Animated.View>;
 }
 

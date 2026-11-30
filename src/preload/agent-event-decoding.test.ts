@@ -16,7 +16,6 @@ const delta = {
   },
 } satisfies ScopedAgentEvent;
 
-// Larger than the Team API limits: 100,000 characters for a command and 100 paths for a list.
 const largeApproval = {
   serverId: "local",
   event: {
@@ -42,6 +41,18 @@ const largeApproval = {
 const hiddenAgents = {
   serverId: "server-1",
   event: { type: "hidden-agents-changed", agents: [{ agentId: "agent-1", hiddenAt: "2026-10-16T09:00:00.000Z" }] },
+} satisfies ScopedAgentEvent;
+
+const sidebarPins = {
+  serverId: "server-1",
+  event: {
+    type: "sidebar-pins-changed",
+    items: [
+      { kind: "channel", id: "channel-1" },
+      { kind: "agent", id: "agent-1" },
+    ],
+    updatedAt: "2026-11-02T09:00:00.000Z",
+  },
 } satisfies ScopedAgentEvent;
 
 const memoryChanges = {
@@ -73,7 +84,6 @@ const memoryChanges = {
   },
 } satisfies ScopedAgentEvent;
 
-/** The memory-changes event with its first change replaced by `change`. */
 function withMemoryChange(change: unknown) {
   const [message] = memoryChanges.event.snapshot.messages;
   return {
@@ -91,6 +101,18 @@ const threadContext = {
   usage: { usedTokens: 148_000, windowTokens: 258_000, autoCompactAt: 0.8, nativeManaged: false },
   compaction: null,
 };
+
+const accountError = {
+  serverId: "local",
+  event: {
+    type: "error",
+    agentId: "agent-1",
+    code: "agent_error",
+    message: "Verify the account.",
+    provider: "antigravity",
+    link: "https://accounts.google.com/signin/continue",
+  },
+} satisfies ScopedAgentEvent;
 
 function withThreadContexts(threadContextStates: unknown[]) {
   return {
@@ -123,6 +145,17 @@ describe("decodeScopedAgentEvent", () => {
     ["a hidden agents change", hiddenAgents],
     ["an empty hidden agents change", { serverId: "local", event: { type: "hidden-agents-changed", agents: [] } }],
     ["the memory changes of a turn", memoryChanges],
+    ["a change of the pinned chats", sidebarPins],
+    [
+      "the pins of a user who never saved a list",
+      { serverId: "local", event: { type: "sidebar-pins-changed", items: [], updatedAt: null } },
+    ],
+    ["a workflow change", { serverId: "local", event: { type: "workflows-changed", workflowId: "workflow-1" } }],
+    [
+      "a workflow change that an agent saved",
+      { serverId: "local", event: { type: "workflows-changed", workflowId: "workflow-1", agentId: "agent-1" } },
+    ],
+    ["an error with the page that fixes the account", accountError],
   ] satisfies [string, ScopedAgentEvent][])("keeps %s", (_name, value) => {
     expect(decodeScopedAgentEvent(value)).toEqual(value);
   });
@@ -155,6 +188,23 @@ describe("decodeScopedAgentEvent", () => {
       },
     ],
     ["hidden agents that are not a list", { ...hiddenAgents, event: { ...hiddenAgents.event, agents: null } }],
+    [
+      "a pin of an unknown kind",
+      { ...sidebarPins, event: { ...sidebarPins.event, items: [{ kind: "workflow", id: "workflow-1" }] } },
+    ],
+    [
+      "a pin that is in the list two times",
+      {
+        ...sidebarPins,
+        event: { ...sidebarPins.event, items: [...sidebarPins.event.items, sidebarPins.event.items[0]] },
+      },
+    ],
+    ["pins with a time that is not a date", { ...sidebarPins, event: { ...sidebarPins.event, updatedAt: "today" } }],
+    [
+      "a workflow change with an agent that is not an id",
+      { serverId: "local", event: { type: "workflows-changed", workflowId: "workflow-1", agentId: 7 } },
+    ],
+    ["an error with a link that is not a text", { ...accountError, event: { ...accountError.event, link: 7 } }],
     ["a bufferedLive that is not a boolean", { ...delta, bufferedLive: "yes" }],
     ["a memory change of an unknown action", withMemoryChange({ memoryId: "memory-1", action: "pinned", text: "x" })],
     [

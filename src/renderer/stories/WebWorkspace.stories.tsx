@@ -8,8 +8,10 @@ import { PROVIDERS_SIGN_IN_V3_ROUTES } from "@openbot/contracts/team-protocol/pr
 import type { TeamApiRequest } from "@openbot/team-client/team-api-requests";
 import { Toaster } from "@openbot/ui";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { saveRemoteWorkspaceFrame } from "../src/features/servers/remote-workspace-frame";
 import { WebWorkspace } from "../src/features/web-client/WebWorkspace";
 import type { WebRuntimeFactory } from "../src/features/web-client/web-client-context";
+import { WebHostOtherTabError } from "../src/features/web-client/web-host-lock";
 import { WebHostIncompatibleError } from "../src/features/web-client/web-runtime";
 import { createBenchWebRuntime } from "../src/preview/bench-web-runtime";
 import { mockAccountCatalogFetch } from "../src/preview/mock-account-catalog";
@@ -19,7 +21,6 @@ import { createMockWebRuntime, mockWebRuntimeFor } from "../src/preview/mock-web
 import { AGENT_ID, TABS_KEY, THREAD_OPTIONS } from "./agent-threads-fixtures";
 import "../src/features/web-client/web-client.css";
 
-/** The account service: the marketplace catalog is a mock, and other routes go to the network. */
 const accountFetch = mockAccountCatalogFetch();
 
 const meta = {
@@ -49,12 +50,10 @@ type Story = StoryObj<typeof meta>;
 
 export const Connected: Story = {};
 
-/** The Marketplace page, opened on an app by a `/app?plugin=<slug>` link. */
 export const MarketplaceApp: Story = {
   args: { pluginSlug: "linear" },
 };
 
-/** A long conversation. `bun run perf:web` streams replies into it and counts the host requests. */
 export const LongConversation: Story = {
   args: { createRuntime: createBenchWebRuntime },
 };
@@ -71,12 +70,16 @@ const failedHostsRuntime: WebRuntimeFactory = (...args) => ({
   },
 });
 
-const otherTabRuntime: WebRuntimeFactory = (...args) => ({
-  ...createMockWebRuntime(...args),
-  connect: async () => {
-    throw new Error("This host is open in another tab. Close that connection before trying again.");
-  },
-});
+const otherTabRuntime: WebRuntimeFactory = (...args) => {
+  const runtime = createMockWebRuntime(...args);
+  return {
+    ...runtime,
+    connect: async (host, options) => {
+      if (!options?.takeOver) throw new WebHostOtherTabError();
+      return runtime.connect(host, options);
+    },
+  };
+};
 
 const incompatibleRuntime: WebRuntimeFactory = (...args) => ({
   ...createMockWebRuntime(...args),
@@ -88,6 +91,31 @@ const incompatibleRuntime: WebRuntimeFactory = (...args) => ({
   },
 });
 
+const SLOW_CONNECT_MS = 6_000;
+
+const savedFrameSlowRuntime: WebRuntimeFactory = (accountId, events) => {
+  const mock = createMockOpenBot();
+  const runtime = mockWebRuntimeFor(mock, events);
+  const saved = mock.api.agent.listAgents().then((agents) => {
+    saveRemoteWorkspaceFrame(accountId, "preview-host", { agents, selectedAgentId: agents[0]?.id ?? null });
+  });
+  return {
+    ...runtime,
+    listHosts: async () => {
+      await saved;
+      return runtime.listHosts();
+    },
+    connect: async (host, options) => {
+      await new Promise((resolve) => setTimeout(resolve, SLOW_CONNECT_MS));
+      return runtime.connect(host, options);
+    },
+  };
+};
+
+export const SavedFrameSlowConnect: Story = {
+  args: { createRuntime: savedFrameSlowRuntime },
+};
+
 export const NoHost: Story = {
   args: { accountEmail: "you@example.com", createRuntime: noHostRuntime },
 };
@@ -96,7 +124,7 @@ export const HostsFailed: Story = {
   args: { accountEmail: "you@example.com", createRuntime: failedHostsRuntime },
 };
 
-export const Disconnected: Story = {
+export const OpenInAnotherTab: Story = {
   args: { accountEmail: "you@example.com", createRuntime: otherTabRuntime },
 };
 
@@ -106,11 +134,6 @@ export const Incompatible: Story = {
 
 const NEW_SERVER_ID = "cloud-server";
 
-/**
- * A server the user just bought or set up, next to the preview computer: no agents, and no provider
- * signed in on the host. The host serves the provider routes, so an owner sees the provider step
- * before the agent form. Claude signs in with a pasted code; any code connects it.
- */
 const newServerRuntime: WebRuntimeFactory = (accountId, events, accountFetch) => {
   const base = createMockWebRuntime(accountId, events, accountFetch);
   const team = createMockOpenBot();
@@ -154,7 +177,6 @@ const newServerRuntime: WebRuntimeFactory = (accountId, events, accountFetch) =>
       verificationUrl: "https://claude.com/cai/oauth/authorize?code=true",
       expiresAt: Date.now() + 600_000,
     }),
-    // The host checks the code for a moment, then Claude is signed in.
     [PROVIDERS_SIGN_IN_V3_ROUTES.codeLoginSubmit]: () => {
       const claude = { id: "claude", version: "2.1.263", message: null } as const;
       setClaude({ ...claude, state: "sign-in-required", connectionState: "connecting" });
@@ -189,7 +211,7 @@ const newServerRuntime: WebRuntimeFactory = (accountId, events, accountFetch) =>
     },
     listAgents: async () => (onNewServer() ? [] : base.listAgents()),
     status: async () => (onNewServer() ? status : base.status()),
-    admin: { request, team: team.api.host },
+    admin: { request, download: request, team: team.api.host },
     dispose: async () => {
       team.dispose();
       await base.dispose();
@@ -201,7 +223,6 @@ export const NewServer: Story = {
   args: { createRuntime: newServerRuntime },
 };
 
-/** A host with side threads: the agent-tasks routes, and rename and delete through `agent-threads-v1`. */
 const threadsRuntime: WebRuntimeFactory = (_accountId, events) => {
   const mock = createMockOpenBot(THREAD_OPTIONS);
   const base = mockWebRuntimeFor(mock, events);
@@ -241,11 +262,10 @@ const threadsRuntime: WebRuntimeFactory = (_accountId, events) => {
   return {
     ...base,
     connect: async (host) => [...(await base.connect(host)), AGENT_TASKS_CAPABILITY, AGENT_THREADS_CAPABILITY],
-    admin: { request, team: mock.api.host },
+    admin: { request, download: request, team: mock.api.host },
   };
 };
 
-/** Side threads in the browser: Chief has two open thread tabs. Open Chief to see them. */
 export const Threads: Story = {
   args: { createRuntime: threadsRuntime },
   render: (args) => {
@@ -262,7 +282,6 @@ export const Threads: Story = {
   },
 };
 
-/** The account server's hosted server list, with the server that Checkout paid for already running. */
 const checkoutFetch: typeof fetch = async (input) => {
   const url = String(input instanceof Request ? input.url : input);
   const body = url.endsWith("/hosting/plans")
@@ -289,7 +308,6 @@ const checkoutFetch: typeof fetch = async (input) => {
   return body ? Response.json(body) : accountFetch(input);
 };
 
-/** The return from Stripe Checkout: the add server dialog opens on the new server's setup. */
 export const CheckoutReturn: Story = {
   args: {
     createRuntime: newServerRuntime,
@@ -298,7 +316,6 @@ export const CheckoutReturn: Story = {
   },
 };
 
-/** A hosted server that stopped because nobody used it. A key press or a click wakes it. */
 const sleepingRuntime: WebRuntimeFactory = (...args) => ({
   ...createMockWebRuntime(...args),
   connect: async () => {
@@ -328,4 +345,23 @@ const sleepingFetch: typeof fetch = async (input, init) => {
 
 export const HostedServerAsleep: Story = {
   args: { createRuntime: sleepingRuntime, accountFetch: sleepingFetch },
+};
+
+const otherTabServersRuntime: WebRuntimeFactory = (...args) => {
+  const runtime = createMockWebRuntime(...args);
+  return {
+    ...runtime,
+    listHosts: async () => {
+      const [computer] = await runtime.listHosts();
+      return computer ? [{ ...computer, hostId: NEW_SERVER_ID, name: "Cloud server" }, computer] : [];
+    },
+    connect: async (host, options) => {
+      if (host.hostId === NEW_SERVER_ID && !options?.takeOver) throw new WebHostOtherTabError();
+      return runtime.connect(host, options);
+    },
+  };
+};
+
+export const OpenInAnotherTabWithServers: Story = {
+  args: { accountEmail: "you@example.com", createRuntime: otherTabServersRuntime },
 };

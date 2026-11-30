@@ -1,8 +1,3 @@
-// The public marketplace catalog and shared agent templates, read from the account service with plain GETs.
-//
-// The desktop app reads the same routes from its main process. The web client serves `/app` from the
-// account service, so it reads them on its own origin. None of these routes needs an account.
-
 import {
   type AgentTemplateDetail,
   decodeAgentTemplateDetail,
@@ -18,6 +13,7 @@ import {
   type MarketplaceSkillQuery,
   marketplaceQueryParams,
 } from "@openbot/contracts/ipc";
+import { decodePluginCatalog, PLUGIN_CATALOG_PATH, type PluginCatalog } from "@openbot/contracts/plugin-catalog";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect, Schema } from "effect";
 
@@ -29,13 +25,15 @@ export interface MarketplaceCatalog {
   skills: {
     list: (query?: MarketplaceSkillQuery) => Effect.Effect<MarketplaceSkillPage, MarketplaceCatalogError>;
     get: (skillId: string) => Effect.Effect<MarketplaceSkillDetail, MarketplaceCatalogError>;
+    getBySlug: (slug: string) => Effect.Effect<MarketplaceSkillDetail, MarketplaceCatalogError>;
   };
   agents: {
     list: (query?: MarketplaceAgentQuery) => Effect.Effect<MarketplaceAgentPage, MarketplaceCatalogError>;
     get: (listingId: string) => Effect.Effect<MarketplaceAgentDetail, MarketplaceCatalogError>;
+    getListing: (agentId: string) => Effect.Effect<MarketplaceAgentDetail, MarketplaceCatalogError>;
   };
-  /** A shared agent template, by the id its link names. */
   templates: { get: (templateId: string) => Effect.Effect<AgentTemplateDetail, MarketplaceCatalogError> };
+  plugins: { catalog: () => Effect.Effect<PluginCatalog, MarketplaceCatalogError> };
 }
 
 export function createMarketplaceCatalog(request: typeof fetch): MarketplaceCatalog {
@@ -62,12 +60,16 @@ export function createMarketplaceCatalog(request: typeof fetch): MarketplaceCata
     skills: {
       list: (query = {}) => read(`/v1/skills/?${marketplaceQueryParams(query)}`, decodeMarketplaceSkillPage),
       get: (skillId) => read(`/v1/skills/${encodeURIComponent(skillId)}`, decodeMarketplaceSkillDetail),
+      getBySlug: (slug) => read(`/v1/skills/slug/${encodeURIComponent(slug)}`, decodeMarketplaceSkillDetail),
     },
     agents: {
       list: (query = {}) =>
         read(`/v1/marketplace/agents/?${marketplaceQueryParams(query)}`, decodeMarketplaceAgentPage),
       get: (listingId) => read(`/v1/marketplace/agents/${encodeURIComponent(listingId)}`, decodeMarketplaceAgentDetail),
+      getListing: (agentId) =>
+        read(`/v1/marketplace/agents/${encodeURIComponent(agentId)}/listing`, decodeMarketplaceAgentDetail),
     },
+    plugins: { catalog: () => read(PLUGIN_CATALOG_PATH, decodePluginCatalog) },
     templates: {
       get: (templateId) =>
         read(

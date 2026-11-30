@@ -1,9 +1,10 @@
 import { attachmentReferenceIds } from "@openbot/contracts/attachment-references";
+import { appendVoiceTranscript } from "@openbot/ui/voice-recording";
 import { createMemo } from "solid-js";
-import { appendVoiceTranscript } from "../../../voice-recording";
-import { EMPTY_DRAFT, type StoredQueueEdit } from "../composer-draft";
+import { EMPTY_DRAFT, rowAttachments, type StoredQueueEdit } from "../composer-draft";
 import { composerDraftKey } from "../conversation-keys";
 import type { ComposerDraft, ConversationProps, ConversationTarget } from "../conversation-types";
+import type { PastePreview } from "./composer-actions";
 
 export interface ComposerStoreDeps {
   props: ConversationProps;
@@ -17,11 +18,16 @@ export interface ComposerStoreDeps {
   editingServerId: () => string | null;
   editingDeliveryId: () => string | null;
   editingPendingSave: () => StoredQueueEdit["pendingSave"] | null;
+  pastePreviews: () => readonly PastePreview[];
   seenMessageIds: Set<string>;
 }
 
-/** The agent, or for a channel the channel, that owns the drafts, errors and panels of the view. */
-export function conversationOwnerId(props: ConversationProps): string | undefined {
+type ConversationOwner = {
+  agent?: Pick<NonNullable<ConversationProps["agent"]>, "id"> | undefined;
+  channel?: Pick<NonNullable<ConversationProps["channel"]>, "id"> | undefined;
+};
+
+export function conversationOwnerId(props: ConversationOwner): string | undefined {
   return props.channel?.id ?? props.agent?.id;
 }
 
@@ -54,6 +60,12 @@ export function createComposerStore(deps: ComposerStoreDeps) {
   const unreferencedDraftAttachments = createMemo(() => {
     const referencedIds = attachmentReferenceIds(currentDraft().text);
     return currentDraft().attachments.filter((attachment) => !referencedIds.has(attachment.id));
+  });
+  const rowDraftAttachments = createMemo(() => rowAttachments(currentDraft().text, currentDraft().attachments));
+  const currentPastePreviews = createMemo(() => {
+    const target = currentTarget();
+    const key = target ? composerDraftKey(target) : undefined;
+    return deps.pastePreviews().filter((preview) => preview.draftKey === key);
   });
   const composerHasContent = createMemo(
     () => Boolean(currentDraft().text.trim()) || currentDraft().attachments.length > 0,
@@ -101,7 +113,6 @@ export function createComposerStore(deps: ComposerStoreDeps) {
   const updateCurrentDraft = (patch: Partial<ComposerDraft>) => {
     const target = currentTarget();
     if (!target) return;
-    // A pending Save owns the outcome: keep the exact request for retry.
     if (
       deps.editingPendingSave() &&
       deps.editingAgentId() === target.agentId &&
@@ -164,6 +175,8 @@ export function createComposerStore(deps: ComposerStoreDeps) {
     currentComposerError,
     currentChatError,
     unreferencedDraftAttachments,
+    rowDraftAttachments,
+    currentPastePreviews,
     composerHasContent,
     replyTarget,
     markMessageSeen,

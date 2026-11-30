@@ -1,17 +1,9 @@
-// Checks the Codex usage reset (#2859). Runs the real agent service on a temporary profile with a fake
-// Codex app-server that counts usage reset credits in `account/rateLimits/read` and spends one on
-// `account/rateLimitResetCredit/consume`, as Codex 0.160.1 does. The first turn hits the plan limit, so
-// the usage limit gate holds the agent. Cases: the credits are read; a reset answers `reset`, spends one
-// credit with one idempotency key, and the held message runs; a second reset with no spent limit answers
-// `nothingToReset`, spends none, and ends a hold that a refused turn left; a credential change, as when a
-// key is saved, ends a hold; another provider is refused.
-// `bun scripts/codex-usage-reset-e2e.ts`. Writes .openbot-build/codex-usage-reset-e2e/report.json.
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AGENT_PROVIDERS, DEFAULT_PROVIDER_ACCOUNT_ID } from "@openbot/contracts/ipc";
+import { AGENT_PROVIDERS, type AgentEvent, DEFAULT_PROVIDER_ACCOUNT_ID } from "@openbot/contracts/ipc";
 import { Effect } from "effect";
 import type { AgentBrowserHost } from "../src/backend/agent/turn-lifecycle";
 
@@ -22,8 +14,10 @@ const home = join(root, "home");
 const fakeCodex = join(root, "codex");
 const consumeLog = join(root, "consumed.jsonl");
 const refusedLog = join(root, "refused.jsonl");
+const turnLog = join(root, "turns.jsonl");
+const modelLog = join(root, "models.jsonl");
+const switchedFlag = join(root, "switched");
 
-// Before the service modules load: the Codex process and the stores read the home folder.
 process.env.HOME = home;
 process.env.CODEX_HOME = join(home, ".codex");
 process.env.OPENBOT_CODEX_PATH = fakeCodex;
@@ -35,12 +29,8 @@ const { runCauseEffect } = await import("../src/backend/effect-boundary");
 const { MailboxStore } = await import("../src/backend/mailbox-store");
 const { OpenBotDatabase } = await import("../src/backend/openbot-database");
 
-/**
- * A Codex app-server with the methods that the service calls. A turn whose text has "limit" spends the
- * plan, and while the plan is spent each turn fails as Codex fails it. A reset credit restores it.
- */
 const FAKE_CODEX = `#!/usr/bin/env node
-const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, readFileSync, rmSync } = require("node:fs");
 if (process.argv.includes("--version")) {
   process.stdout.write("codex-cli 0.160.1\\n");
   process.exit(0);
@@ -75,7 +65,7 @@ const answer = (message) => {
       appendFileSync(${JSON.stringify(consumeLog)}, JSON.stringify({ idempotencyKey: params.idempotencyKey, outcome }) + "\\n");
       return write({ id: message.id, result: { outcome } });
     }
-    case "model/list": return write({ id: message.id, result: { data: [{ model: "gpt-6-luna", displayName: "GPT-6 Luna" }] } });
+    case "model/list": return write({ id: message.id, result: { data: [{ model: "gpt-6-luna", displayName: "GPT-6 Luna" }, { model: "gpt-6-terra", displayName: "GPT-6 Terra" }] } });
     case "plugin/list": return write({ id: message.id, result: { marketplaces: [] } });
     case "config/read": return write({ id: message.id, result: config });
     case "config/batchWrite": return write({ id: message.id, result: {} });
@@ -86,19 +76,20 @@ const answer = (message) => {
     case "thread/items/list": return write({ id: message.id, result: { data: [], nextCursor: null } });
     case "thread/read": return write({ id: message.id, result: { thread: { id: params.threadId, turns: [] } } });
     case "turn/start": {
-      // Unique across a restart, as Codex turn ids are: the service ignores the end of a turn id it saw end.
       const turnId = "turn-" + process.pid + "-" + (++turns);
-      if (!hit && JSON.stringify(params.input).includes("limit")) { hit = true; spent = true; }
-      // A refusal that the plan does not show, as when Codex counted a limit that ended since. Once per
-      // message, also across a restart, so the retry of a released message runs.
-      const input = JSON.stringify(params.input);
+      const input = JSON.stringify(params.input[params.input.length - 1]);
+      if (!hit && input.includes("limit")) { hit = true; spent = true; }
+      if (input.includes("Exhaust")) spent = true;
+      if (existsSync(${JSON.stringify(switchedFlag)})) { rmSync(${JSON.stringify(switchedFlag)}); spent = false; }
+      appendFileSync(${JSON.stringify(turnLog)}, JSON.stringify(params.input) + "\\n");
+      appendFileSync(${JSON.stringify(modelLog)}, JSON.stringify(params.model) + "\\n");
       const refused = existsSync(${JSON.stringify(refusedLog)}) ? readFileSync(${JSON.stringify(refusedLog)}, "utf8").split("\\n") : [];
       const transient = input.includes("transient") && !refused.includes(input);
       if (transient) appendFileSync(${JSON.stringify(refusedLog)}, input + "\\n");
       write({ id: message.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
       write({ method: "turn/started", params: { threadId: params.threadId, turn: { id: turnId } } });
       setTimeout(() => {
-        if (spent || transient) {
+        if ((spent || transient) && params.model !== "gpt-6-terra") {
           const error = { message: "You've hit your usage limit. Try again later.", codexErrorInfo: "usageLimitExceeded" };
           write({ method: "error", params: { threadId: params.threadId, turnId, error, willRetry: false } });
           write({ method: "turn/completed", params: { threadId: params.threadId, turn: { id: turnId, status: "failed", error } } });
@@ -145,6 +136,7 @@ const report: { cases: CaseReport[]; passed: boolean; error?: string } = { cases
 const unused = () => Effect.die(new Error("Not used by this check."));
 const browser: AgentBrowserHost = {
   listTabs: () => [],
+  toolCanUseTab: () => false,
   beginTakeover: unused,
   endTakeover: () => {},
   resolveUploadTarget: unused,
@@ -158,9 +150,11 @@ const browser: AgentBrowserHost = {
   endControl: () => {},
   close: () => Effect.void,
   clearAgentSession: () => Effect.void,
+  shareTab: () => undefined,
+  unshareThread: () => undefined,
+  agentTab: () => null,
 };
 
-/** Waits for a state of the service. */
 async function waitFor<T>(label: string, read: () => T | null | undefined | false, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -168,6 +162,25 @@ async function waitFor<T>(label: string, read: () => T | null | undefined | fals
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}.`);
     await new Promise((done) => setTimeout(done, 25));
+  }
+}
+
+function turnInputs(): string[] {
+  try {
+    return readFileSync(turnLog, "utf8").split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function turnModels(): string[] {
+  try {
+    return readFileSync(modelLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch {
+    return [];
   }
 }
 
@@ -196,7 +209,6 @@ const agents = new AgentService({
 
 try {
   await runCauseEffect(agents.initialize());
-  // The dock's reading starts Codex and counts its credits.
   await runCauseEffect(agents.getUsage());
   const before = await runCauseEffect(agents.providerUsageResets("codex"));
   assert.deepEqual(before, [{ provider: "codex", accountId: DEFAULT_PROVIDER_ACCOUNT_ID, available: 2 }]);
@@ -241,7 +253,6 @@ try {
     passed: true,
   });
 
-  // A refused turn holds the agent, but the plan shows no spent window: the gate waits for its timer.
   await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "A transient refusal." }));
   await waitFor("the refusal to hold the agent again", () =>
     agents.getRuntimeSnapshot().usageLimits?.some((limit) => limit.agentId === agent.id),
@@ -266,7 +277,6 @@ try {
     passed: true,
   });
 
-  // A new key serves the provider's own sign-in, so the old credential's limit no longer applies.
   await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "Another transient refusal." }));
   await waitFor("the refusal to hold the agent before the credential change", () =>
     agents.getRuntimeSnapshot().usageLimits?.some((limit) => limit.agentId === agent.id),
@@ -281,6 +291,122 @@ try {
   );
   assert.equal(consumed().length, 2, "A credential change spends no reset credit.");
   report.cases.push({ name: "a credential change ends a hold", details: null, passed: true });
+
+  const notices: number[] = [];
+  const onEvent = (event: AgentEvent) => {
+    if (event.type === "usage-limit-reached" && event.agentId === agent.id) notices.push(event.agentCount);
+  };
+  agents.on("event", onEvent);
+  await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "Exhaust the plan." }));
+  const spentHold = await waitFor("the spent plan to hold the agent", () =>
+    agents.getRuntimeSnapshot().usageLimits?.find((limit) => limit.agentId === agent.id && limit.resetsAt !== null),
+  );
+  await waitFor("the first notice", () => notices.length === 1);
+  const turnsBefore = turnInputs().length;
+  await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "Still spent?" }));
+  await waitFor("the user's message to try a turn", () => turnInputs().length > turnsBefore);
+  const stillHeld = await waitFor("the refused try to hold both messages again", () => {
+    const statuses = agents
+      .listQueue(agent.id)
+      .deliveries.map((delivery) => delivery.status)
+      .filter((status) => status !== "completed");
+    return (
+      statuses.length === 2 &&
+      statuses.every((status) => status === "queued") &&
+      agents.getRuntimeSnapshot().usageLimits?.some((limit) => limit.agentId === agent.id) &&
+      statuses
+    );
+  });
+  assert.equal(notices.length, 1, "A refused try does not announce the limit again.");
+  assert.equal(turnInputs().length, turnsBefore + 1, "One message from the user tries one turn.");
+  writeFileSync(switchedFlag, "");
+  await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "After the account switch." }));
+  await waitFor("the held messages to run on the new account", () =>
+    agents.listQueue(agent.id).deliveries.every((delivery) => delivery.status === "completed"),
+  );
+  assert.ok(
+    !agents.getRuntimeSnapshot().usageLimits?.some((limit) => limit.agentId === agent.id),
+    "A completed try ends the limit.",
+  );
+  assert.equal(consumed().length, 2, "A try spends no reset credit.");
+  agents.off("event", onEvent);
+  report.cases.push({
+    name: "a message from the user tries one turn before the reset",
+    details: { spentHold, stillHeld, notices },
+    passed: true,
+  });
+
+  await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "Exhaust the plan again." }));
+  const heldForDelete = await waitFor("the spent plan to hold the message before the delete", () => {
+    const statuses = agents
+      .listQueue(agent.id)
+      .deliveries.map((delivery) => delivery.status)
+      .filter((status) => status !== "completed");
+    return (
+      statuses.length > 0 &&
+      statuses.every((status) => status === "queued") &&
+      agents.getRuntimeSnapshot().usageLimits?.some((limit) => limit.agentId === agent.id) &&
+      statuses
+    );
+  });
+  const turnsBeforeDelete = turnInputs().length;
+  await runCauseEffect(agents.ensureAgentDeletable(agent.id));
+  await runCauseEffect(agents.deleteAgent(agent.id));
+  assert.ok(!agents.listAgents().some((candidate) => candidate.id === agent.id), "The held agent is deleted.");
+  assert.equal(mailbox.hasUnfinishedDelivery(agent.id), false, "Its held message is deleted with it.");
+  assert.equal(turnInputs().length, turnsBeforeDelete, "The delete starts no turn.");
+  report.cases.push({
+    name: "an agent that a usage limit holds can be deleted",
+    details: { heldForDelete },
+    passed: true,
+  });
+
+  await waitFor("the spent plan to hold GPT-6 Luna", () =>
+    agents.getRuntimeSnapshot().usageLimitedModels?.some((limit) => limit.model === "gpt-6-luna"),
+  );
+  const backup = await runCauseEffect(
+    agents.createAgent({
+      name: "Backup",
+      description: "Checks the try before the backup.",
+      avatarSeed: "backup",
+      avatarHue: null,
+      initialMessage: "Start on Terra.",
+      provider: "codex",
+      model: "gpt-6-terra",
+    }),
+  );
+  const done = () => agents.listQueue(backup.id).deliveries.every((delivery) => delivery.status === "completed");
+  const modelOf = () => agents.listAgents().find((candidate) => candidate.id === backup.id)?.model;
+  await waitFor("the first message to run on GPT-6 Terra", done);
+  await runCauseEffect(
+    agents.updateAgent({
+      agentId: backup.id,
+      model: "gpt-6-luna",
+      backupModels: { automatic: true, order: [{ provider: "codex", model: "gpt-6-terra" }] },
+    }),
+  );
+  const triesFrom = turnModels().length;
+  await runCauseEffect(agents.sendMessage({ agentId: backup.id, text: "Still spent on Luna?" }));
+  await waitFor("the message to run on the backup", () => done() && modelOf() === "gpt-6-terra");
+  const tried = turnModels().slice(triesFrom);
+  assert.deepEqual(tried, ["gpt-6-luna", "gpt-6-terra"], "The message tries the held model, then the backup.");
+  writeFileSync(switchedFlag, "");
+  await runCauseEffect(agents.updateAgent({ agentId: backup.id, model: "gpt-6-luna" }));
+  const returnFrom = turnModels().length;
+  await runCauseEffect(agents.sendMessage({ agentId: backup.id, text: "Reset outside OpenBot." }));
+  await waitFor("the message to run on the model that the limit held", done);
+  const returned = turnModels().slice(returnFrom);
+  assert.deepEqual(returned, ["gpt-6-luna"], "After a reset outside OpenBot, the message runs on the held model.");
+  assert.equal(modelOf(), "gpt-6-luna", "The agent stays on the model that it tried.");
+  assert.ok(
+    !agents.getRuntimeSnapshot().usageLimitedModels?.some((limit) => limit.model === "gpt-6-luna"),
+    "A completed try ends the limit.",
+  );
+  report.cases.push({
+    name: "an agent set to switch without asking tries the held model before its backup",
+    details: { tried, returned },
+    passed: true,
+  });
 
   const refused = await runCauseEffect(agents.resetProviderUsage("claude", DEFAULT_PROVIDER_ACCOUNT_ID)).then(
     () => null,

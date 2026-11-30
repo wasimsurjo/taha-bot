@@ -1,7 +1,14 @@
 import {
+  parseSetAgentDefaultChoiceInput,
   parseUpdateAgentAdminSettingsInput,
   parseUpdateAgentBackupModelsInput,
+  parseUpdateAgentBuiltinMemoryInput,
+  parseUpdateAgentDefaultsInput,
+  parseUpdateAgentFastModeInput,
   parseUpdateAgentHostSettingsInput,
+  parseUpdateAgentNewChatInput,
+  parseUpdateAgentPlanCardInput,
+  parseUpdateAgentSpeedInput,
   parseUpdateAgentTaskLimitInput,
 } from "@openbot/contracts/ipc";
 import { AGENT_ADMIN_CAPABILITY, AGENT_ADMIN_ROUTES } from "@openbot/contracts/team-protocol/agent-admin-v1";
@@ -10,27 +17,37 @@ import {
   AGENT_BACKUP_MODELS_ROUTES,
 } from "@openbot/contracts/team-protocol/agent-backup-models-v1";
 import {
+  AGENT_BUILTIN_MEMORY_CAPABILITY,
+  AGENT_BUILTIN_MEMORY_ROUTES,
+} from "@openbot/contracts/team-protocol/agent-builtin-memory-v1";
+import { AGENT_DEFAULTS_CAPABILITY, AGENT_DEFAULTS_ROUTES } from "@openbot/contracts/team-protocol/agent-defaults-v1";
+import {
+  AGENT_FAST_MODE_CAPABILITY,
+  AGENT_FAST_MODE_ROUTES,
+} from "@openbot/contracts/team-protocol/agent-fast-mode-v1";
+import {
   AGENT_HOST_SETTINGS_CAPABILITY,
   AGENT_HOST_SETTINGS_ROUTES,
 } from "@openbot/contracts/team-protocol/agent-host-settings-v1";
+import { AGENT_NEW_CHAT_CAPABILITY, AGENT_NEW_CHAT_ROUTES } from "@openbot/contracts/team-protocol/agent-new-chat-v1";
+import {
+  AGENT_PLAN_CARD_CAPABILITY,
+  AGENT_PLAN_CARD_ROUTES,
+} from "@openbot/contracts/team-protocol/agent-plan-card-v1";
+import { AGENT_SPEED_CAPABILITY, AGENT_SPEED_ROUTES } from "@openbot/contracts/team-protocol/agent-speed-v1";
 import {
   AGENT_TASK_LIMIT_CAPABILITY,
   AGENT_TASK_LIMIT_ROUTES,
 } from "@openbot/contracts/team-protocol/agent-task-limit-v1";
+import { MODEL_STEERING_CAPABILITY, MODEL_STEERING_ROUTES } from "@openbot/contracts/team-protocol/model-steering-v1";
 import { sourceText } from "@openbot/i18n/source";
 import { runCauseEffect } from "../../backend/effect-boundary";
 import { AgentNotFoundError } from "../agent-admin-settings";
 import type { TeamApiAdmin } from "./dependencies";
 import { HttpError } from "./http-error";
 import type { RouteOutcome, TeamApiRequestContext } from "./request-context";
-import { readJson, requireAdmin, requireVisibleBodyAgent, stringField } from "./request-helpers";
+import { readJson, requireAdmin, requireAgentLevel, requireVisibleBodyAgent, stringField } from "./request-helpers";
 
-/**
- * Access and auto-approve of one agent, changed from a joined server. Together they are the agent's
- * Permissions level, which decides what the agent may do on this computer, so only an owner or admin
- * can read or change them. `autoApproveLocked` is always false now that Turbo mode is gone; the
- * field stays because released clients read it. Frozen by `agent-admin-v1`.
- */
 export async function routeAgentAdmin(
   context: TeamApiRequestContext,
   admin: TeamApiAdmin | undefined,
@@ -44,7 +61,6 @@ export async function routeAgentAdmin(
   if (!settings || !capabilities.has(AGENT_ADMIN_CAPABILITY))
     throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
   requireAdmin(member);
-  // `readJson` has already run the body through the agent-admin wire codec.
   const body = await readJson(request);
   requireVisibleBodyAgent(body, hiddenAgentIds);
   try {
@@ -62,12 +78,6 @@ export async function routeAgentAdmin(
   }
 }
 
-/**
- * Computer Use, local scripts and the busy-message mode of one agent, changed from a joined server.
- * Each one acts only on this computer, so only an owner or admin can read or change them. The app
- * default for a busy message stays a local choice: the route reports it and cannot change it.
- * Frozen by `agent-host-settings-v1`.
- */
 export async function routeAgentHostSettings(
   context: TeamApiRequestContext,
   admin: TeamApiAdmin | undefined,
@@ -81,7 +91,6 @@ export async function routeAgentHostSettings(
   if (!settings || !capabilities.has(AGENT_HOST_SETTINGS_CAPABILITY))
     throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
   requireAdmin(member);
-  // `readJson` has already run the body through the agent-host-settings wire codec.
   const body = await readJson(request);
   requireVisibleBodyAgent(body, hiddenAgentIds);
   try {
@@ -99,11 +108,6 @@ export async function routeAgentHostSettings(
   }
 }
 
-/**
- * The backup models of one agent, changed from a joined server. They decide which of this computer's
- * providers and accounts the agent moves to at a usage limit, so only an owner or admin can read or
- * change them. Frozen by `agent-backup-models-v1`.
- */
 export async function routeAgentBackupModels(
   context: TeamApiRequestContext,
   admin: TeamApiAdmin | undefined,
@@ -117,14 +121,12 @@ export async function routeAgentBackupModels(
   if (!settings || !capabilities.has(AGENT_BACKUP_MODELS_CAPABILITY))
     throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
   requireAdmin(member);
-  // `readJson` has already run the body through the agent-backup-models wire codec.
   const body = await readJson(request);
   requireVisibleBodyAgent(body, hiddenAgentIds);
   try {
     if (read) return json(200, settings.readBackupModels(stringField(body, "agentId")));
     let input: ReturnType<typeof parseUpdateAgentBackupModelsInput>;
     try {
-      // The wire takes any provider id; this computer refuses one it does not know.
       input = parseUpdateAgentBackupModelsInput(body);
     } catch (error) {
       throw new HttpError(400, error instanceof Error ? error.message : "Invalid backup models.");
@@ -136,11 +138,6 @@ export async function routeAgentBackupModels(
   }
 }
 
-/**
- * How many tasks of one agent run a turn at the same time, changed from a joined server. It decides
- * how much work the agent puts on this computer, so only an owner or admin can read or change it.
- * Frozen by `agent-task-limit-v1`.
- */
 export async function routeAgentTaskLimit(
   context: TeamApiRequestContext,
   admin: TeamApiAdmin | undefined,
@@ -154,7 +151,6 @@ export async function routeAgentTaskLimit(
   if (!settings || !capabilities.has(AGENT_TASK_LIMIT_CAPABILITY))
     throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
   requireAdmin(member);
-  // `readJson` has already run the body through the agent-task-limit wire codec.
   const body = await readJson(request);
   requireVisibleBodyAgent(body, hiddenAgentIds);
   try {
@@ -166,6 +162,226 @@ export async function routeAgentTaskLimit(
       throw new HttpError(400, error instanceof Error ? error.message : "Invalid task limit.");
     }
     return json(200, await runCauseEffect(settings.updateTaskLimit(input)));
+  } catch (error) {
+    if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
+    throw error;
+  }
+}
+
+export async function routeAgentNewChat(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, member, request, json } = context;
+  const read = method === "POST" && url.pathname === AGENT_NEW_CHAT_ROUTES.settings;
+  const update = method === "POST" && url.pathname === AGENT_NEW_CHAT_ROUTES.update;
+  if (!read && !update) return "unmatched";
+  const settings = admin?.agentHost;
+  if (!settings || !capabilities.has(AGENT_NEW_CHAT_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
+  requireAdmin(member);
+  const body = await readJson(request);
+  requireVisibleBodyAgent(body, hiddenAgentIds);
+  try {
+    if (read) return json(200, settings.readNewChat(stringField(body, "agentId")));
+    let input: ReturnType<typeof parseUpdateAgentNewChatInput>;
+    try {
+      input = parseUpdateAgentNewChatInput(body);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid new chat setting.");
+    }
+    return json(200, await runCauseEffect(settings.updateNewChat(input)));
+  } catch (error) {
+    if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
+    throw error;
+  }
+}
+
+export async function routeAgentPlanCard(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, member, request, json } = context;
+  const read = method === "POST" && url.pathname === AGENT_PLAN_CARD_ROUTES.settings;
+  const update = method === "POST" && url.pathname === AGENT_PLAN_CARD_ROUTES.update;
+  if (!read && !update) return "unmatched";
+  const settings = admin?.agentHost;
+  if (!settings || !capabilities.has(AGENT_PLAN_CARD_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
+  requireAdmin(member);
+  const body = await readJson(request);
+  requireVisibleBodyAgent(body, hiddenAgentIds);
+  try {
+    if (read) return json(200, settings.readPlanCard(stringField(body, "agentId")));
+    let input: ReturnType<typeof parseUpdateAgentPlanCardInput>;
+    try {
+      input = parseUpdateAgentPlanCardInput(body);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid plan card setting.");
+    }
+    return json(200, await runCauseEffect(settings.updatePlanCard(input)));
+  } catch (error) {
+    if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
+    throw error;
+  }
+}
+
+export async function routeAgentBuiltinMemory(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, member, request, json } = context;
+  const read = method === "POST" && url.pathname === AGENT_BUILTIN_MEMORY_ROUTES.settings;
+  const update = method === "POST" && url.pathname === AGENT_BUILTIN_MEMORY_ROUTES.update;
+  if (!read && !update) return "unmatched";
+  const settings = admin?.agentHost;
+  if (!settings || !capabilities.has(AGENT_BUILTIN_MEMORY_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
+  requireAdmin(member);
+  const body = await readJson(request);
+  requireVisibleBodyAgent(body, hiddenAgentIds);
+  try {
+    if (read) return json(200, settings.readBuiltinMemory(stringField(body, "agentId")));
+    let input: ReturnType<typeof parseUpdateAgentBuiltinMemoryInput>;
+    try {
+      input = parseUpdateAgentBuiltinMemoryInput(body);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid memory setting.");
+    }
+    return json(200, await runCauseEffect(settings.updateBuiltinMemory(input)));
+  } catch (error) {
+    if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
+    throw error;
+  }
+}
+
+export async function routeAgentFastMode(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, request, json } = context;
+  const models = method === "POST" && url.pathname === AGENT_FAST_MODE_ROUTES.models;
+  const read = method === "POST" && url.pathname === AGENT_FAST_MODE_ROUTES.settings;
+  const update = method === "POST" && url.pathname === AGENT_FAST_MODE_ROUTES.update;
+  if (!models && !read && !update) return "unmatched";
+  const settings = admin?.agentHost;
+  if (!settings || !capabilities.has(AGENT_FAST_MODE_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
+  const body = await readJson(request);
+  if (models) return json(200, { models: settings.listFastModels() });
+  requireVisibleBodyAgent(body, hiddenAgentIds);
+  const agentId = stringField(body, "agentId");
+  requireAgentLevel(context, agentId, read ? "view" : "manage");
+  try {
+    if (read) return json(200, settings.readFastMode(agentId));
+    let input: ReturnType<typeof parseUpdateAgentFastModeInput>;
+    try {
+      input = parseUpdateAgentFastModeInput(body);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid fast mode setting.");
+    }
+    return json(
+      200,
+      await runCauseEffect(settings.updateFastMode({ agentId: input.agentId, fastMode: input.fastMode })),
+    );
+  } catch (error) {
+    if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
+    throw error;
+  }
+}
+
+export async function routeAgentSpeed(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, request, json } = context;
+  const models = method === "POST" && url.pathname === AGENT_SPEED_ROUTES.models;
+  const read = method === "POST" && url.pathname === AGENT_SPEED_ROUTES.settings;
+  const update = method === "POST" && url.pathname === AGENT_SPEED_ROUTES.update;
+  if (!models && !read && !update) return "unmatched";
+  const settings = admin?.agentHost;
+  if (!settings || !capabilities.has(AGENT_SPEED_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
+  const body = await readJson(request);
+  if (models) return json(200, { models: settings.listSpeedModels() });
+  requireVisibleBodyAgent(body, hiddenAgentIds);
+  const agentId = stringField(body, "agentId");
+  requireAgentLevel(context, agentId, read ? "view" : "manage");
+  try {
+    if (read) return json(200, settings.readSpeed(agentId));
+    let input: ReturnType<typeof parseUpdateAgentSpeedInput>;
+    try {
+      input = parseUpdateAgentSpeedInput(body);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid speed setting.");
+    }
+    return json(200, await runCauseEffect(settings.updateSpeed(input)));
+  } catch (error) {
+    if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
+    throw error;
+  }
+}
+
+export async function routeModelSteering(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, request, json } = context;
+  if (method !== "POST" || url.pathname !== MODEL_STEERING_ROUTES.list) return "unmatched";
+  const settings = admin?.agentHost;
+  if (!settings || !capabilities.has(MODEL_STEERING_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.modelVisibilityUnsupported"));
+  await readJson(request);
+  const models = settings.listSteeringModels();
+  const visibility = admin?.modelVisibility;
+  const listed = visibility ? await runCauseEffect(visibility.picker(models)) : models;
+  return json(200, { models: listed.map(({ provider, id }) => ({ provider, id })) });
+}
+
+export async function routeAgentDefaults(
+  context: TeamApiRequestContext,
+  admin: TeamApiAdmin | undefined,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, member, request, json } = context;
+  const read = method === "POST" && url.pathname === AGENT_DEFAULTS_ROUTES.settings;
+  const update = method === "POST" && url.pathname === AGENT_DEFAULTS_ROUTES.update;
+  const choice = method === "POST" && url.pathname === AGENT_DEFAULTS_ROUTES.choice;
+  if (!read && !update && !choice) return "unmatched";
+  const settings = admin?.agentDefaults;
+  if (!settings || !capabilities.has(AGENT_DEFAULTS_CAPABILITY))
+    throw new HttpError(400, sourceText("error.team.agentSettingsUnsupported"));
+  requireAdmin(member);
+  const body = await readJson(request);
+  const visible = (overview: ReturnType<typeof settings.read>) => ({
+    ...overview,
+    agents: overview.agents.filter((agent) => !hiddenAgentIds.has(agent.agentId)),
+  });
+  if (read) return json(200, visible(settings.read()));
+  if (update) {
+    let input: ReturnType<typeof parseUpdateAgentDefaultsInput>;
+    try {
+      input = parseUpdateAgentDefaultsInput(body);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid agent defaults.");
+    }
+    return json(200, visible(await runCauseEffect(settings.update(input))));
+  }
+  let input: ReturnType<typeof parseSetAgentDefaultChoiceInput>;
+  try {
+    input = parseSetAgentDefaultChoiceInput(body);
+  } catch (error) {
+    throw new HttpError(400, error instanceof Error ? error.message : "Invalid agent default choice.");
+  }
+  if (input.agentIds.some((agentId) => hiddenAgentIds.has(agentId)))
+    throw new HttpError(404, sourceText("error.team.agentNotFound"));
+  try {
+    return json(200, visible(await runCauseEffect(settings.setChoice(input))));
   } catch (error) {
     if (error instanceof AgentNotFoundError) throw new HttpError(404, error.message);
     throw error;

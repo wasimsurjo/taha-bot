@@ -1,8 +1,12 @@
 import type { AppInfo, CentralAuthUser } from "@openbot/contracts/ipc";
+import { isBoolean, isDynamicRecord, isNumber } from "@openbot/contracts/runtime-values";
 import {
   ANALYTICS_GENERATIONS,
+  analyticsOnByDefault,
   classifyFailure,
+  currentAnalyticsInstallId,
   type FailureProperties,
+  newAnalyticsInstallId,
   openPanelTransport,
   ReportQueue,
   safeProperties,
@@ -11,7 +15,6 @@ import { indexedReportStorage } from "@openbot/telemetry/browser";
 import { Effect } from "effect";
 import { version } from "../../../package.json";
 
-/** The desktop schema generation. Product events and failure reports send the same value. */
 export const ANALYTICS_SCHEMA_VERSION = ANALYTICS_GENERATIONS.desktop;
 
 let queue: ReportQueue | undefined;
@@ -19,8 +22,12 @@ let enabled = false;
 let configured = false;
 const startup: { properties: FailureProperties; timestamp: number }[] = [];
 let profileId: string | null = null;
-/** The web analytics preference. The key keeps its first name, so stored choices stay. */
+let installId: string | null = null;
+let webInstallId: string | null | undefined;
 export const WEB_PREFERENCE = "openbot:web:error-reports-enabled";
+const WEB_ACCOUNT_PENDING = "openbot:web:analytics-account-pending";
+const WEB_KEEP_OFF = "openbot:web:analytics-keep-off";
+const WEB_INSTALL_ID = "openbot:web:analytics-install-id";
 
 export function configureDesktopReports(
   info: AppInfo,
@@ -42,6 +49,7 @@ export function configureDesktopReports(
       event_schema_version: ANALYTICS_SCHEMA_VERSION,
     },
   );
+  installId = info.analyticsInstallId ?? null;
   configureErrorReports(tracking, user?.id ?? null);
 }
 
@@ -51,11 +59,14 @@ export function configureErrorReports(tracking: boolean, accountId: string | nul
   if (queue) {
     const initial = !configured;
     configured = true;
+    const account = tracking ? accountId : null;
+    const subject = tracking ? accountId : installId;
+    const sending = tracking || subject !== null;
     Effect.runFork(
-      queue.configure(enabled, profileId).pipe(
+      queue.configure(sending, subject).pipe(
         Effect.andThen(() => {
           const pending = startup.splice(0);
-          return initial && enabled && profileId === null
+          return initial && sending && account === null
             ? Effect.forEach(pending, (entry) =>
                 queue ? queue.record("notification_shown", entry.properties, entry.timestamp) : Effect.void,
               )
@@ -66,35 +77,112 @@ export function configureErrorReports(tracking: boolean, accountId: string | nul
   }
 }
 
+let webSignedIn = false;
+let webChoice: boolean | null = null;
+
 export function webReportsEnabled(): boolean {
   try {
     const stored = localStorage.getItem(WEB_PREFERENCE);
-    return stored === null || stored === "true";
+    if (stored !== null) return stored === "true";
+  } catch {
+    return false;
+  }
+  return webChoice ?? (webSignedIn || webAnalyticsDefault());
+}
+
+export function webReportsAgreed(): boolean {
+  try {
+    return localStorage.getItem(WEB_PREFERENCE) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function webAnalyticsDefault(): boolean {
+  try {
+    const region = new Intl.Locale(navigator.language).region;
+    return region !== undefined && analyticsOnByDefault(region, Intl.DateTimeFormat().resolvedOptions().timeZone);
   } catch {
     return false;
   }
 }
 
 export function configureWebReports(user: Pick<CentralAuthUser, "id" | "email"> | null): void {
+  webSignedIn = user !== null;
   if (!import.meta.env.PROD || window.location.origin !== "https://openbot.run") return;
   queue ??= new ReportQueue(
     indexedReportStorage("openbot-web-error-reports-v1"),
     openPanelTransport({ clientId: "6c989975-87ef-4f0c-857e-ab449a65b5c2" }),
     { surface: "web", platform: "web", app_version: version, event_schema_version: ANALYTICS_GENERATIONS.web },
   );
+  installId = webAnalyticsInstallId();
   configureErrorReports(webReportsEnabled(), user?.id ?? null);
 }
 
-export function setWebReportsEnabled(value: boolean): boolean {
-  // Disable first. A failed write must never permit a pending send.
-  if (!value) configureErrorReports(false);
+export function webAnalyticsInstallId(): string | null {
+  if (webInstallId !== undefined) return webInstallId;
+  const now = Date.now();
+  const stored = (): string | null => {
+    try {
+      return currentAnalyticsInstallId(JSON.parse(localStorage.getItem(WEB_INSTALL_ID) ?? "null"), now)?.id ?? null;
+    } catch {
+      return null;
+    }
+  };
+  webInstallId = stored();
+  if (webInstallId) return webInstallId;
   try {
+    localStorage.setItem(WEB_INSTALL_ID, JSON.stringify(newAnalyticsInstallId(crypto.randomUUID(), now)));
+    webInstallId = stored();
+  } catch {
+    webInstallId = null;
+  }
+  return webInstallId;
+}
+
+export function webKeepsOff(): boolean {
+  try {
+    return localStorage.getItem(WEB_PREFERENCE) === "false" && localStorage.getItem(WEB_KEEP_OFF) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function setWebReportsEnabled(value: boolean): boolean {
+  if (!value) configureErrorReports(false);
+  webChoice = value;
+  try {
+    const keepOff = !value && webKeepsOff();
     localStorage.setItem(WEB_PREFERENCE, String(value));
+    localStorage.setItem(WEB_KEEP_OFF, String(keepOff));
     configureErrorReports(value);
   } catch {
     configureErrorReports(false);
   }
   return enabled;
+}
+
+export interface WebAccountPending {
+  enabled: boolean;
+  at: number;
+}
+
+export function webAccountPending(): WebAccountPending | null {
+  try {
+    const stored = JSON.parse(localStorage.getItem(WEB_ACCOUNT_PENDING) ?? "null");
+    return isDynamicRecord(stored) && isBoolean(stored.enabled) && isNumber(stored.at)
+      ? { enabled: stored.enabled, at: stored.at }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setWebAccountPending(value: boolean | null): void {
+  try {
+    if (value === null) localStorage.removeItem(WEB_ACCOUNT_PENDING);
+    else localStorage.setItem(WEB_ACCOUNT_PENDING, JSON.stringify({ enabled: value, at: Date.now() }));
+  } catch {}
 }
 
 export function reportNotification(properties: FailureProperties): void {

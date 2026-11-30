@@ -2,8 +2,11 @@ import type {
   AgentAdminSettings,
   AgentBackupModelSettings,
   AgentBackupModels,
+  AgentBuiltinMemorySettings,
+  AgentFastModeSettings,
   AgentHostSettings,
-  AgentTaskLimitSettings,
+  AgentNewChatSettings,
+  AgentPlanCardSettings,
   AgentUsageLimitReturn,
   BusyMessageMode,
   ServerSummary,
@@ -13,14 +16,17 @@ import type {
 } from "@openbot/contracts/ipc";
 import { AGENT_ADMIN_CAPABILITY } from "@openbot/contracts/team-protocol/agent-admin-v1";
 import { AGENT_BACKUP_MODELS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-backup-models-v1";
+import { AGENT_BUILTIN_MEMORY_CAPABILITY } from "@openbot/contracts/team-protocol/agent-builtin-memory-v1";
+import { AGENT_FAST_MODE_CAPABILITY } from "@openbot/contracts/team-protocol/agent-fast-mode-v1";
 import { AGENT_HOST_SETTINGS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-host-settings-v1";
-import { AGENT_TASK_LIMIT_CAPABILITY } from "@openbot/contracts/team-protocol/agent-task-limit-v1";
+import { AGENT_NEW_CHAT_CAPABILITY } from "@openbot/contracts/team-protocol/agent-new-chat-v1";
+import { AGENT_PLAN_CARD_CAPABILITY } from "@openbot/contracts/team-protocol/agent-plan-card-v1";
+import { AGENT_SPEED_CAPABILITY } from "@openbot/contracts/team-protocol/agent-speed-v1";
 import { currentText } from "@openbot/ui/text";
-import { createEffect, createStore, untrack } from "solid-js";
-import { serverCanAdminister } from "../servers/server-capabilities";
+import { createEffect, createMemo, createStore, untrack } from "solid-js";
+import { serverCanAdminister, serverSupportsCapability } from "../servers/server-capabilities";
 import { type AgentsPort, agentsPort } from "./agents-port";
 
-/** The web client sends these host calls over its own connection. */
 export type RemoteAgentAdminCalls = Pick<
   AgentsPort["agent"],
   | "getAgentAdminSettings"
@@ -29,11 +35,16 @@ export type RemoteAgentAdminCalls = Pick<
   | "updateAgentHostSettings"
   | "getAgentBackupModels"
   | "updateAgentBackupModels"
-  | "getAgentTaskLimit"
-  | "updateAgentTaskLimit"
+  | "getAgentNewChat"
+  | "updateAgentNewChat"
+  | "getAgentPlanCard"
+  | "updateAgentPlanCard"
+  | "getAgentBuiltinMemory"
+  | "updateAgentBuiltinMemory"
+  | "getAgentFastMode"
+  | "updateAgentFastMode"
 >;
 
-/** A joined server where this account may change agent access and auto-approve. */
 function serverCanAdministerAgents(server: ServerSummary | undefined): server is ServerSummary {
   return serverCanAdminister(server, AGENT_ADMIN_CAPABILITY);
 }
@@ -45,15 +56,16 @@ interface RemoteAgentAdminState {
   hostSettings: AgentHostSettings | null;
   backupKey: string | null;
   backupModels: AgentBackupModelSettings | null;
-  taskLimitKey: string | null;
-  taskLimit: AgentTaskLimitSettings | null;
+  newChatKey: string | null;
+  newChat: AgentNewChatSettings | null;
+  planCardKey: string | null;
+  planCard: AgentPlanCardSettings | null;
+  builtinMemoryKey: string | null;
+  builtinMemory: AgentBuiltinMemorySettings | null;
+  fastModeKey: string | null;
+  fastMode: AgentFastModeSettings | null;
 }
 
-/**
- * Access and auto-approve of one agent on a joined server, read from its host. This computer's own
- * agents keep reading the agent summary and the local approval preference, so the target is null
- * for them. The Team API agent summary does not carry either value.
- */
 export function createRemoteAgentAdmin(
   target: () => { server: ServerSummary; agentId: string; updatedAt?: string | null } | null,
   calls: () => RemoteAgentAdminCalls = () => agentsPort().agent,
@@ -65,16 +77,21 @@ export function createRemoteAgentAdmin(
     hostSettings: null,
     backupKey: null,
     backupModels: null,
-    taskLimitKey: null,
-    taskLimit: null,
+    newChatKey: null,
+    newChat: null,
+    planCardKey: null,
+    planCard: null,
+    builtinMemoryKey: null,
+    builtinMemory: null,
+    fastModeKey: null,
+    fastMode: null,
   });
-  const hostKey = () => {
+  const hostKey = createMemo(() => {
     const current = target();
     if (current?.server.kind !== "remote" || !serverCanAdminister(current.server, AGENT_HOST_SETTINGS_CAPABILITY))
       return null;
     return JSON.stringify([current.server.id, current.agentId]);
-  };
-  /** Null until the host answers for the current agent. */
+  });
   const currentHostSettings = () => (state.hostKey !== null && state.hostKey === hostKey() ? state.hostSettings : null);
   function acceptHost(requestKey: string, settings: AgentHostSettings): void {
     if (hostKey() !== requestKey) return;
@@ -84,9 +101,8 @@ export function createRemoteAgentAdmin(
     });
   }
   let hostReadGeneration = 0;
-  // A settings change on another client updates the agent's timestamp in the released summary.
   createEffect(
-    () => JSON.stringify([hostKey(), target()?.updatedAt]),
+    createMemo(() => JSON.stringify([hostKey(), target()?.updatedAt])),
     () => {
       const requestKey = untrack(hostKey);
       const generation = ++hostReadGeneration;
@@ -105,12 +121,12 @@ export function createRemoteAgentAdmin(
         .catch(() => undefined);
     },
   );
-  const backupKey = () => {
+  const backupKey = createMemo(() => {
     const current = target();
     if (current?.server.kind !== "remote" || !serverCanAdminister(current.server, AGENT_BACKUP_MODELS_CAPABILITY))
       return null;
     return JSON.stringify([current.server.id, current.agentId]);
-  };
+  });
   function acceptBackup(requestKey: string, settings: AgentBackupModelSettings): void {
     if (backupKey() !== requestKey) return;
     setState((draft) => {
@@ -120,7 +136,7 @@ export function createRemoteAgentAdmin(
   }
   let backupReadGeneration = 0;
   createEffect(
-    () => JSON.stringify([backupKey(), target()?.updatedAt]),
+    createMemo(() => JSON.stringify([backupKey(), target()?.updatedAt])),
     () => {
       const requestKey = untrack(backupKey);
       const generation = ++backupReadGeneration;
@@ -136,50 +152,149 @@ export function createRemoteAgentAdmin(
         .then((settings) => {
           if (generation === backupReadGeneration) acceptBackup(requestKey, settings);
         })
-        // A failed read keeps the setting hidden. A host can save a provider that this version does not know.
         .catch(() => undefined);
     },
   );
-  const taskLimitKey = () => {
+  const newChatKey = createMemo(() => {
     const current = target();
-    if (current?.server.kind !== "remote" || !serverCanAdminister(current.server, AGENT_TASK_LIMIT_CAPABILITY))
+    if (current?.server.kind !== "remote" || !serverCanAdminister(current.server, AGENT_NEW_CHAT_CAPABILITY))
       return null;
     return JSON.stringify([current.server.id, current.agentId]);
-  };
-  function acceptTaskLimit(requestKey: string, settings: AgentTaskLimitSettings): void {
-    if (taskLimitKey() !== requestKey) return;
+  });
+  function acceptNewChat(requestKey: string, settings: AgentNewChatSettings): void {
+    if (newChatKey() !== requestKey) return;
     setState((draft) => {
-      draft.taskLimitKey = requestKey;
-      draft.taskLimit = settings;
+      draft.newChatKey = requestKey;
+      draft.newChat = settings;
     });
   }
-  let taskLimitReadGeneration = 0;
+  let newChatReadGeneration = 0;
   createEffect(
-    () => JSON.stringify([taskLimitKey(), target()?.updatedAt]),
+    createMemo(() => JSON.stringify([newChatKey(), target()?.updatedAt])),
     () => {
-      const requestKey = untrack(taskLimitKey);
-      const generation = ++taskLimitReadGeneration;
-      if (untrack(() => state.taskLimitKey) !== requestKey)
+      const requestKey = untrack(newChatKey);
+      const generation = ++newChatReadGeneration;
+      if (untrack(() => state.newChatKey) !== requestKey)
         setState((draft) => {
-          draft.taskLimitKey = null;
-          draft.taskLimit = null;
+          draft.newChatKey = null;
+          draft.newChat = null;
         });
       const current = untrack(target);
       if (!requestKey || !current) return;
       calls()
-        .getAgentTaskLimit(current.agentId, current.server.id)
+        .getAgentNewChat(current.agentId, current.server.id)
         .then((settings) => {
-          if (generation === taskLimitReadGeneration) acceptTaskLimit(requestKey, settings);
+          if (generation === newChatReadGeneration) acceptNewChat(requestKey, settings);
         })
-        // A failed read keeps the setting hidden. The host checks the role on every write anyway.
         .catch(() => undefined);
     },
   );
-  const key = () => {
+  const planCardKey = createMemo(() => {
+    const current = target();
+    if (current?.server.kind !== "remote" || !serverCanAdminister(current.server, AGENT_PLAN_CARD_CAPABILITY))
+      return null;
+    return JSON.stringify([current.server.id, current.agentId]);
+  });
+  function acceptPlanCard(requestKey: string, settings: AgentPlanCardSettings): void {
+    if (planCardKey() !== requestKey) return;
+    setState((draft) => {
+      draft.planCardKey = requestKey;
+      draft.planCard = settings;
+    });
+  }
+  let planCardReadGeneration = 0;
+  createEffect(
+    createMemo(() => JSON.stringify([planCardKey(), target()?.updatedAt])),
+    () => {
+      const requestKey = untrack(planCardKey);
+      const generation = ++planCardReadGeneration;
+      if (untrack(() => state.planCardKey) !== requestKey)
+        setState((draft) => {
+          draft.planCardKey = null;
+          draft.planCard = null;
+        });
+      const current = untrack(target);
+      if (!requestKey || !current) return;
+      calls()
+        .getAgentPlanCard(current.agentId, current.server.id)
+        .then((settings) => {
+          if (generation === planCardReadGeneration) acceptPlanCard(requestKey, settings);
+        })
+        .catch(() => undefined);
+    },
+  );
+  const builtinMemoryKey = createMemo(() => {
+    const current = target();
+    if (current?.server.kind !== "remote" || !serverCanAdminister(current.server, AGENT_BUILTIN_MEMORY_CAPABILITY))
+      return null;
+    return JSON.stringify([current.server.id, current.agentId]);
+  });
+  function acceptBuiltinMemory(requestKey: string, settings: AgentBuiltinMemorySettings): void {
+    if (builtinMemoryKey() !== requestKey) return;
+    setState((draft) => {
+      draft.builtinMemoryKey = requestKey;
+      draft.builtinMemory = settings;
+    });
+  }
+  let builtinMemoryReadGeneration = 0;
+  createEffect(
+    createMemo(() => JSON.stringify([builtinMemoryKey(), target()?.updatedAt])),
+    () => {
+      const requestKey = untrack(builtinMemoryKey);
+      const generation = ++builtinMemoryReadGeneration;
+      if (untrack(() => state.builtinMemoryKey) !== requestKey)
+        setState((draft) => {
+          draft.builtinMemoryKey = null;
+          draft.builtinMemory = null;
+        });
+      const current = untrack(target);
+      if (!requestKey || !current) return;
+      calls()
+        .getAgentBuiltinMemory(current.agentId, current.server.id)
+        .then((settings) => {
+          if (generation === builtinMemoryReadGeneration) acceptBuiltinMemory(requestKey, settings);
+        })
+        .catch(() => undefined);
+    },
+  );
+  const fastModeKey = createMemo(() => {
+    const current = target();
+    if (current?.server.kind !== "remote" || !serverHasFastMode(current.server)) return null;
+    return JSON.stringify([current.server.id, current.agentId]);
+  });
+  function acceptFastMode(requestKey: string, settings: AgentFastModeSettings): void {
+    if (fastModeKey() !== requestKey) return;
+    setState((draft) => {
+      draft.fastModeKey = requestKey;
+      draft.fastMode = settings;
+    });
+  }
+  let fastModeReadGeneration = 0;
+  createEffect(
+    createMemo(() => JSON.stringify([fastModeKey(), target()?.updatedAt])),
+    () => {
+      const requestKey = untrack(fastModeKey);
+      const generation = ++fastModeReadGeneration;
+      if (untrack(() => state.fastModeKey) !== requestKey)
+        setState((draft) => {
+          draft.fastModeKey = null;
+          draft.fastMode = null;
+        });
+      const current = untrack(target);
+      if (!requestKey || !current) return;
+      calls()
+        .getAgentFastMode(current.agentId, current.server.id)
+        .then((settings) => {
+          if (generation === fastModeReadGeneration) acceptFastMode(requestKey, settings);
+        })
+        .catch(() => undefined);
+    },
+  );
+  const key = createMemo(() => {
     const current = target();
     if (current?.server.kind !== "remote" || !serverCanAdministerAgents(current.server)) return null;
     return JSON.stringify([current.server.id, current.agentId]);
-  };
+  });
 
   function accept(requestKey: string, settings: AgentAdminSettings): void {
     if (key() !== requestKey) return;
@@ -189,7 +304,6 @@ export function createRemoteAgentAdmin(
     });
   }
 
-  // A new agent never shows the values of the previous one while its own are read.
   createEffect(key, (requestKey) => {
     setState((draft) => {
       draft.key = null;
@@ -200,17 +314,15 @@ export function createRemoteAgentAdmin(
     calls()
       .getAgentAdminSettings(current.agentId, current.server.id)
       .then((settings) => accept(requestKey, settings))
-      // A failed read keeps the controls hidden, as for a member. The host checks the role on every write anyway.
       .catch(() => undefined);
   });
 
   return {
     automation: (): boolean | undefined => currentHostSettings()?.allowAutomation,
-    /** Undefined until the host answers. Null: the agent follows the host default. */
+    computerUse: (): boolean | undefined => currentHostSettings()?.computerUse,
     busyMessageMode: (): BusyMessageMode | null | undefined => currentHostSettings()?.busyMessageMode,
-    /** The host's own default. Only the host changes it. */
     defaultBusyMessageMode: (): BusyMessageMode | undefined => currentHostSettings()?.defaultBusyMessageMode,
-    async updateHostSettings(input: Omit<UpdateAgentHostSettingsInput, "computerUse">): Promise<void> {
+    async updateHostSettings(input: UpdateAgentHostSettingsInput): Promise<void> {
       const server = target()?.server;
       if (server?.kind !== "remote" || !serverCanAdminister(server, AGENT_HOST_SETTINGS_CAPABILITY))
         throw new Error(currentText().t("agent.error.adminOnly"));
@@ -218,10 +330,8 @@ export function createRemoteAgentAdmin(
       if (hostKey() === JSON.stringify([server.id, input.agentId])) hostReadGeneration += 1;
       acceptHost(JSON.stringify([server.id, input.agentId]), settings);
     },
-    /** Undefined for a local agent, before the host answers, and when it does not serve the capability. */
     backupModels: (): AgentBackupModels | null | undefined =>
       state.backupKey !== null && state.backupKey === backupKey() ? state.backupModels?.backupModels : undefined,
-    /** The model that the agent left for a usage limit. The Team API agent summary does not carry it. */
     usageLimitReturn: (): AgentUsageLimitReturn | null | undefined =>
       state.backupKey !== null && state.backupKey === backupKey() ? state.backupModels?.usageLimitReturn : undefined,
     async updateBackupModels(agentId: string, backupModels: AgentBackupModels | null): Promise<void> {
@@ -232,29 +342,60 @@ export function createRemoteAgentAdmin(
       if (backupKey() === JSON.stringify([server.id, agentId])) backupReadGeneration += 1;
       acceptBackup(JSON.stringify([server.id, agentId]), settings);
     },
-    /** Undefined for a local agent, before the host answers, and without the capability. Null: the default. */
-    taskLimit: (): number | null | undefined =>
-      state.taskLimitKey !== null && state.taskLimitKey === taskLimitKey() ? state.taskLimit?.taskLimit : undefined,
-    async updateTaskLimit(agentId: string, taskLimit: number | null): Promise<void> {
+    allowNewChat: (): boolean | undefined =>
+      state.newChatKey !== null && state.newChatKey === newChatKey() ? state.newChat?.allowNewChat : undefined,
+    async updateNewChat(agentId: string, allowNewChat: boolean): Promise<void> {
       const server = target()?.server;
-      if (server?.kind !== "remote" || !serverCanAdminister(server, AGENT_TASK_LIMIT_CAPABILITY))
+      if (server?.kind !== "remote" || !serverCanAdminister(server, AGENT_NEW_CHAT_CAPABILITY))
         throw new Error(currentText().t("agent.error.adminOnly"));
-      const settings = await calls().updateAgentTaskLimit({ agentId, taskLimit }, server.id);
-      if (taskLimitKey() === JSON.stringify([server.id, agentId])) taskLimitReadGeneration += 1;
-      acceptTaskLimit(JSON.stringify([server.id, agentId]), settings);
+      const settings = await calls().updateAgentNewChat({ agentId, allowNewChat }, server.id);
+      if (newChatKey() === JSON.stringify([server.id, agentId])) newChatReadGeneration += 1;
+      acceptNewChat(JSON.stringify([server.id, agentId]), settings);
     },
-    /** Null for a local agent, before the first answer, and when the host does not serve the capability. */
+    quickAcknowledgement: (): boolean | undefined =>
+      state.planCardKey !== null && state.planCardKey === planCardKey()
+        ? state.planCard?.quickAcknowledgement
+        : undefined,
+    async updatePlanCard(agentId: string, quickAcknowledgement: boolean): Promise<void> {
+      const server = target()?.server;
+      if (server?.kind !== "remote" || !serverCanAdminister(server, AGENT_PLAN_CARD_CAPABILITY))
+        throw new Error(currentText().t("agent.error.adminOnly"));
+      const settings = await calls().updateAgentPlanCard({ agentId, quickAcknowledgement }, server.id);
+      if (planCardKey() === JSON.stringify([server.id, agentId])) planCardReadGeneration += 1;
+      acceptPlanCard(JSON.stringify([server.id, agentId]), settings);
+    },
+    memory: (): boolean | undefined =>
+      state.builtinMemoryKey !== null && state.builtinMemoryKey === builtinMemoryKey()
+        ? state.builtinMemory?.memory
+        : undefined,
+    async updateBuiltinMemory(agentId: string, memory: boolean): Promise<void> {
+      const server = target()?.server;
+      if (server?.kind !== "remote" || !serverCanAdminister(server, AGENT_BUILTIN_MEMORY_CAPABILITY))
+        throw new Error(currentText().t("agent.error.adminOnly"));
+      const settings = await calls().updateAgentBuiltinMemory({ agentId, memory }, server.id);
+      if (builtinMemoryKey() === JSON.stringify([server.id, agentId])) builtinMemoryReadGeneration += 1;
+      acceptBuiltinMemory(JSON.stringify([server.id, agentId]), settings);
+    },
+    fastMode: (): boolean | null | undefined =>
+      state.fastModeKey !== null && state.fastModeKey === fastModeKey() ? state.fastMode?.fastMode : undefined,
+    ultrafast: (): boolean =>
+      state.fastModeKey !== null && state.fastModeKey === fastModeKey() && state.fastMode?.ultrafast === true,
+    async updateFastMode(agentId: string, fastMode: boolean, ultrafast = false): Promise<void> {
+      const server = target()?.server;
+      if (server?.kind !== "remote" || !serverHasFastMode(server))
+        throw new Error(currentText().t("error.agent.settingsLocalOnly"));
+      const settings = await calls().updateAgentFastMode(
+        { agentId, fastMode, ...(fastMode && ultrafast ? { ultrafast: true } : {}) },
+        server.id,
+      );
+      if (fastModeKey() === JSON.stringify([server.id, agentId])) fastModeReadGeneration += 1;
+      acceptFastMode(JSON.stringify([server.id, agentId]), settings);
+    },
     settings: (): AgentAdminSettings | null => (state.key !== null && state.key === key() ? state.settings : null),
-    /** Undefined until the host answers. A released host with Turbo mode on locks every agent to auto-approve. */
     autoApproves: (): boolean | undefined => {
       const settings = state.key !== null && state.key === key() ? state.settings : null;
       return settings ? settings.autoApprove || settings.autoApproveLocked : undefined;
     },
-    /**
-     * Writes to the host of the selected server. The agent is named by the caller, because an
-     * approval card or the settings panel can outlive a switch to another agent. Rejects with the
-     * host's reason, so the caller shows it.
-     */
     async update(input: UpdateAgentAdminSettingsInput): Promise<void> {
       const server = target()?.server;
       if (!serverCanAdministerAgents(server) || server.kind !== "remote")
@@ -265,32 +406,58 @@ export function createRemoteAgentAdmin(
   };
 }
 
-/**
- * Sends a profile change to an agent of a joined server. The Team API agent route ignores access,
- * so access, Local scripts, the busy-message mode, backup models and the task limit go to their admin
- * routes. Other fields keep the agent route.
- */
 export async function updateRemoteAgent(
-  admin: Pick<RemoteAgentAdmin, "update" | "updateHostSettings" | "updateBackupModels" | "updateTaskLimit">,
+  admin: Pick<
+    RemoteAgentAdmin,
+    | "update"
+    | "updateHostSettings"
+    | "updateBackupModels"
+    | "updateNewChat"
+    | "updatePlanCard"
+    | "updateBuiltinMemory"
+    | "updateFastMode"
+  >,
   input: UpdateAgentInput,
   updateProfile: (input: UpdateAgentInput) => Promise<void>,
 ): Promise<void> {
-  const { access, allowAutomation, busyMessageMode, backupModels, taskLimit, agentId, ...fields } = input;
-  // A joined server's host keeps one value for each agent: it has no account default to return to.
-  // Only Settings › Agents sends `null`, and only for this computer, so no user sees this error.
-  // It comes before the first write, so that a wrong call changes nothing.
+  const {
+    access,
+    computerUse,
+    allowAutomation,
+    busyMessageMode,
+    backupModels,
+    allowNewChat,
+    quickAcknowledgement,
+    memory,
+    fastMode,
+    ultrafast,
+    agentId,
+    ...fields
+  } = input;
   if (allowAutomation === null) throw new Error("A joined server has no default for Local scripts.");
+  if (quickAcknowledgement === null) throw new Error("A joined server has no default for the plan card.");
+  if (allowNewChat === null) throw new Error("A joined server has no default for new chats.");
   if (access !== undefined) await admin.update({ agentId, access });
-  // Null busy-message mode is valid here: the agent follows the host default.
-  if (allowAutomation !== undefined || busyMessageMode !== undefined)
+  if (computerUse !== undefined || allowAutomation !== undefined || busyMessageMode !== undefined)
     await admin.updateHostSettings({
       agentId,
+      ...(computerUse === undefined ? {} : { computerUse }),
       ...(allowAutomation === undefined ? {} : { allowAutomation }),
       ...(busyMessageMode === undefined ? {} : { busyMessageMode }),
     });
   if (backupModels !== undefined) await admin.updateBackupModels(agentId, backupModels);
-  if (taskLimit !== undefined) await admin.updateTaskLimit(agentId, taskLimit);
+  if (allowNewChat !== undefined) await admin.updateNewChat(agentId, allowNewChat);
+  if (quickAcknowledgement !== undefined) await admin.updatePlanCard(agentId, quickAcknowledgement);
+  if (memory !== undefined) await admin.updateBuiltinMemory(agentId, memory);
+  if (fastMode !== undefined) await admin.updateFastMode(agentId, fastMode, ultrafast === true);
   if (Object.keys(fields).length) await updateProfile({ agentId, ...fields });
 }
 
 export type RemoteAgentAdmin = ReturnType<typeof createRemoteAgentAdmin>;
+
+function serverHasFastMode(server: Parameters<typeof serverSupportsCapability>[0]): boolean {
+  return (
+    serverSupportsCapability(server, AGENT_SPEED_CAPABILITY) ||
+    serverSupportsCapability(server, AGENT_FAST_MODE_CAPABILITY)
+  );
+}

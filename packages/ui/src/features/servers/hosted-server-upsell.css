@@ -1,14 +1,7 @@
-/*
- * The offer of a hosted server: a notice at the routine list, a modal after a new routine, and a
- * line in the offline notice. A border beam marks it as an offer, not a fault.
- */
-
-/* The notice: the icon on the title line, and the actions under the text. */
 .hosted-upsell-notice {
   flex: none;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: start;
-  margin-top: var(--openbot-space-3);
   padding: var(--openbot-space-3);
 }
 
@@ -26,14 +19,9 @@
 }
 
 .hosted-upsell-notice .ui-alert-actions {
-  justify-content: flex-start;
   margin-top: var(--openbot-space-2);
 }
 
-/*
- * The border beam, after libraries.dev/beam: a conic gradient that turns around the border, and a
- * soft glow outside it.
- */
 @property --hosted-upsell-beam-angle {
   syntax: "<angle>";
   inherits: false;
@@ -48,7 +36,6 @@
     var(--openbot-bg-surface-raised);
 }
 
-/* The sharp line: the gradient, masked to a 1px ring. */
 .hosted-upsell-beam::before,
 .hosted-upsell-beam-glow > span {
   position: absolute;
@@ -75,7 +62,6 @@
   );
 }
 
-/* The glow: a wider ring of the beam colours, blurred by its parent, so the mask does not cut the blur. */
 .hosted-upsell-beam-glow {
   position: absolute;
   inset: calc(-1 * var(--openbot-space-3));
@@ -112,7 +98,6 @@
   }
 }
 
-/* The modal. It portals out of the workspace, so the rules match the content element itself. */
 .hosted-upsell-modal {
   width: min(420px, 100%);
   display: grid;
@@ -148,7 +133,6 @@
   margin-top: var(--openbot-space-3);
 }
 
-/* The picture: a laptop and a server, drawn with plain lines. */
 .hosted-upsell-modal .hosted-upsell-scene {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -226,7 +210,6 @@
   border-radius: var(--openbot-radius-sm);
 }
 
-/* One light on each unit; the lights stay on. */
 .hosted-upsell-modal .hosted-upsell-rack span::after {
   position: absolute;
   top: 50%;
@@ -248,7 +231,6 @@
   animation-delay: 1s;
 }
 
-/* Status: one chip. The laptop chip changes with the lid. */
 .hosted-upsell-modal .hosted-upsell-status {
   display: grid;
   justify-items: center;
@@ -334,7 +316,6 @@
   }
 }
 
-/* With reduced motion, the picture shows the end state: lid closed, routine stopped, server on. */
 @media (prefers-reduced-motion: reduce) {
   .hosted-upsell-modal .hosted-upsell-laptop-lid,
   .hosted-upsell-modal .hosted-upsell-laptop-screen svg,
@@ -354,7 +335,6 @@
   }
 }
 
-/* The line in the offline notice. */
 .hosted-upsell-offline {
   display: flex;
   flex-wrap: wrap;

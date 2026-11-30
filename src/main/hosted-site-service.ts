@@ -4,11 +4,15 @@ import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   checkHostedSitePath,
+  HOSTED_SITE_ACCOUNT_LIMIT,
   HOSTED_SITE_HOST_ID_HEADER,
   HOSTED_SITE_HOST_TOKEN_HEADER,
   HOSTED_SITE_MIME_TYPES,
+  HOSTED_SITE_UNLINKED_LIMIT,
   HOSTED_SITE_UPLOAD_LIMITS,
+  type HostedSiteLimitReason,
   type HostedSitePathProblem,
+  parseHostedSiteLimitReason,
   parseHostedSiteList,
   parseHostedSiteSummary,
 } from "@openbot/contracts/hosted-sites";
@@ -58,6 +62,7 @@ interface PendingUpload {
   uploadedPaths: Set<string>;
   createdAt: number;
   inFlight: Deferred.Deferred<HostedSiteSummary, HostedSiteFailure> | null;
+  serverScoped: boolean;
 }
 
 export interface HostedSiteAuthClient {
@@ -69,7 +74,6 @@ export interface HostedSiteAuthClient {
   ): Effect.Effect<T, CentralAuthOperationError>;
 }
 
-/** The registered server of this computer and its machine token. The token is a secret: never log it. */
 export interface HostedSiteServerCredential {
   hostId: string;
   machineToken: string;
@@ -77,11 +81,6 @@ export interface HostedSiteServerCredential {
 
 const UNLINKED_SCOPE = "?scope=unlinked";
 
-/**
- * The sites of this computer's server. A computer that is a registered server proves it with its machine
- * token, and its new sites count against the server's plan. Without a credential, the account's unlinked
- * bucket holds the sites. The list shows both, because the unlinked sites belong to this computer's account.
- */
 export class HostedSiteDesktopService {
   readonly #pendingUploads = new Map<string, PendingUpload>();
 
@@ -126,7 +125,6 @@ export class HostedSiteDesktopService {
     return this.upload(input, input.siteId, allowedRoots);
   }
 
-  /** Deletes a site of this server, or an unlinked site of this account. Only for this computer's own user. */
   delete(siteId: string): Effect.Effect<void, HostedSiteFailure> {
     return Effect.gen({ self: this }, function* () {
       const key = operationKey("delete");
@@ -134,18 +132,11 @@ export class HostedSiteDesktopService {
       if (credential) {
         const result = yield* Effect.result(this.deleteSite(siteId, key, serverHeaders(credential)));
         if (Result.isSuccess(result)) return;
-        const error = result.failure.cause;
-        if (!(error instanceof Error && "code" in error && error.code === "site_other_server"))
-          return yield* result.failure;
+        if (authErrorCode(result.failure.cause) !== "site_other_server") return yield* result.failure;
       }
       yield* this.deleteSite(siteId, key, {}, UNLINKED_SCOPE);
     });
   }
-
-  /**
-   * The sites of this server only, for a member on a joined server. The unlinked sites belong to the owner's
-   * account, not to the server, so a member never sees or deletes them.
-   */
 
   listServerSites(): Effect.Effect<HostedSiteList, HostedSiteFailure> {
     return Effect.gen({ self: this }, function* () {
@@ -169,10 +160,6 @@ export class HostedSiteDesktopService {
     });
   }
 
-  /**
-   * A site that this computer published before it was a registered server is in the account's unlinked
-   * bucket. The Worker refuses it in the server scope before it claims the key, so the same key can update it.
-   */
   private createSession(
     create: (headers: Record<string, string>, query?: string) => Effect.Effect<UploadSession, HostedSiteFailure>,
     siteId: string | null,
@@ -182,9 +169,7 @@ export class HostedSiteDesktopService {
       if (!credential) return yield* create({});
       const result = yield* Effect.result(create(serverHeaders(credential)));
       if (Result.isSuccess(result)) return result.success;
-      const error = result.failure.cause;
-      if (siteId === null || !(error instanceof Error && "code" in error && error.code === "site_other_server"))
-        return yield* result.failure;
+      if (siteId === null || authErrorCode(result.failure.cause) !== "site_other_server") return yield* result.failure;
       return yield* create({}, UNLINKED_SCOPE);
     });
   }
@@ -228,6 +213,7 @@ export class HostedSiteDesktopService {
         uploadedPaths: new Set(),
         createdAt: Date.now(),
         inFlight: null,
+        serverScoped: false,
       };
       this.#pendingUploads.set(signature, pending);
     }
@@ -235,7 +221,18 @@ export class HostedSiteDesktopService {
     const done = Deferred.makeUnsafe<HostedSiteSummary, HostedSiteFailure>();
     pending.inFlight = done;
     const entry = pending;
+    const resumed = entry.session !== null;
     return yield* this.performUpload(input, siteId, prepared, entry).pipe(
+      Effect.catch((failure) => {
+        if (!resumed || authErrorCode(failure.cause) !== "upload_expired") return Effect.fail(failure);
+        entry.uploadKey = operationKey(siteId ? "replace" : "publish");
+        entry.activationKey = operationKey("activate");
+        entry.session = null;
+        entry.uploadedPaths.clear();
+        entry.createdAt = Date.now();
+        return this.performUpload(input, siteId, prepared, entry);
+      }),
+      Effect.catch((failure) => this.siteLimitFailure(failure, entry.serverScoped)),
       Effect.tap(() => Effect.sync(() => this.#pendingUploads.delete(signature))),
       Effect.onExit((exit) => Deferred.done(done, exit)),
       Effect.ensuring(
@@ -253,8 +250,9 @@ export class HostedSiteDesktopService {
     pending: PendingUpload,
   ): Effect.Effect<HostedSiteSummary, HostedSiteFailure> {
     return Effect.gen({ self: this }, function* () {
-      const createSession = (headers: Record<string, string>, query = "") =>
-        retryTransport(() =>
+      const createSession = (headers: Record<string, string>, query = "") => {
+        pending.serverScoped = HOSTED_SITE_HOST_ID_HEADER in headers;
+        return retryTransport(() =>
           this.auth.requestAuthorized(
             `/v1/sites/${query}`,
             {
@@ -278,6 +276,7 @@ export class HostedSiteDesktopService {
             decodeUploadSession,
           ),
         );
+      };
       const session = pending.session ?? (yield* this.createSession(createSession, siteId));
       pending.session = session;
       for (const file of prepared.files) {
@@ -287,10 +286,7 @@ export class HostedSiteDesktopService {
             `/v1/sites/uploads/${encodeURIComponent(session.uploadId)}/file?path=${encodeURIComponent(file.path)}`,
             {
               method: "PUT",
-              headers: {
-                "Content-Type": file.mimeType,
-                "Content-Length": String(file.size),
-              },
+              headers: { "Content-Type": file.mimeType },
               body: arrayBuffer(file.bytes),
             },
             decodeUploadResult,
@@ -308,6 +304,28 @@ export class HostedSiteDesktopService {
         ),
       );
     });
+  }
+
+  private siteLimitFailure(failure: HostedSiteFailure, serverScoped: boolean): Effect.Effect<never, HostedSiteFailure> {
+    if (authErrorCode(failure.cause) !== "site_limit") return Effect.fail(failure);
+    const credential = serverScoped ? this.serverCredential() : null;
+    const list = credential
+      ? this.auth.requestAuthorized(
+          "/v1/sites/",
+          { method: "GET", headers: serverHeaders(credential) },
+          decodeSiteSlots,
+        )
+      : this.auth.requestAuthorized(`/v1/sites/${UNLINKED_SCOPE}`, { method: "GET" }, decodeSiteSlots);
+    const unlinkedFailure = new HostedSiteFailure({
+      cause: new Error(sourceText("error.site.unlinkedLimit", { count: HOSTED_SITE_UNLINKED_LIMIT })),
+    });
+    return list.pipe(
+      Effect.matchEffect({
+        onFailure: () => Effect.fail(credential ? failure : unlinkedFailure),
+        onSuccess: (slots) =>
+          Effect.fail(new HostedSiteFailure({ cause: new Error(siteLimitText(slots, credential !== null)) })),
+      }),
+    );
   }
 
   private prunePendingUploads(): void {
@@ -493,6 +511,16 @@ function decodeSiteList(value: unknown): HostedSiteList {
   return list;
 }
 
+function decodeSiteSlots(value: unknown): { limit: number; reason: HostedSiteLimitReason | null } {
+  return { limit: decodeSiteList(value).limit, reason: parseHostedSiteLimitReason(value) };
+}
+
+function siteLimitText(slots: { limit: number; reason: HostedSiteLimitReason | null }, server: boolean): string {
+  if (slots.reason === "account") return sourceText("error.site.accountLimit", { count: HOSTED_SITE_ACCOUNT_LIMIT });
+  if (slots.reason === "shared") return sourceText("error.site.sharedLimit");
+  return sourceText(server ? "error.site.serverLimit" : "error.site.unlinkedLimit", { count: slots.limit });
+}
+
 function serverHeaders(credential: HostedSiteServerCredential | null): Record<string, string> {
   if (!credential) return {};
   return { [HOSTED_SITE_HOST_ID_HEADER]: credential.hostId, [HOSTED_SITE_HOST_TOKEN_HEADER]: credential.machineToken };
@@ -541,6 +569,10 @@ function uploadSignature(input: PublishHostedSiteInput, siteId: string | null, p
   return hash.digest("hex");
 }
 
+function authErrorCode(error: unknown): string | null {
+  return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : null;
+}
+
 function retryTransport<A>(
   request: () => Effect.Effect<A, CentralAuthOperationError>,
 ): Effect.Effect<A, HostedSiteFailure> {
@@ -563,7 +595,6 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
 
 function isInside(root: string, target: string): boolean {
   const path = relative(root, target);
-  // `..notes.md` is a child; only `..` itself or a `../` prefix leaves the root.
   return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 

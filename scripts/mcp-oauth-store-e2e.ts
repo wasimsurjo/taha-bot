@@ -1,16 +1,9 @@
-// Checks that an MCP sign-in can recover a server whose saved row is unread, without deleting the
-// file and without dropping the rows of other servers. The first cases call the real
-// `McpOAuthStore` directly. The sign-in cases run the real `McpOAuth` and the real SDK flow
-// (discovery, registration, browser, token exchange) against a local OAuth server on the loopback
-// address, so the store sees the writes in the order Connect makes them. The cipher is fake, so
-// this does not open Keychain or a browser.
-//
-// `bun scripts/mcp-oauth-store-e2e.ts`. Writes .openbot-build/mcp-oauth-store-e2e/report.json.
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { mcpAccountUrl } from "@openbot/contracts/mcp-accounts";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect } from "effect";
 import { z } from "zod";
@@ -18,6 +11,7 @@ import { runCauseEffect } from "../src/backend/effect-boundary";
 import {
   McpOAuth,
   type McpOAuthRecord,
+  mcpOAuthAccountKey,
   mcpOAuthRecordSchema,
   normalizeResource,
 } from "../src/backend/mcp-oauth-provider";
@@ -72,7 +66,6 @@ async function writeEnvelope(path: string, rows: Record<string, string>): Promis
   await writeFile(path, `${JSON.stringify({ version: 1, servers: rows })}\n`);
 }
 
-/** Asserts that the file holds exactly `expected`, in any order. */
 async function expectRows(path: string, expected: Record<string, string>): Promise<void> {
   const actual = await servers(path);
   assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
@@ -87,14 +80,15 @@ async function expectUnreadable(operation: Effect.Effect<void, { readonly cause:
   });
 }
 
-/** An authorization server and the protected-resource metadata of the MCP server at `/mcp`. */
 async function startAuthorizationServer() {
+  const seen: string[] = [];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", base);
-    await readBody(request);
-    answer(url.pathname, request, response);
+    const body = await readBody(request);
+    seen.push(`${request.url ?? ""} ${body}`);
+    answer(url.pathname, request, response, body);
   });
-  function answer(path: string, request: IncomingMessage, response: ServerResponse) {
+  function answer(path: string, request: IncomingMessage, response: ServerResponse, body: string) {
     if (path === "/.well-known/oauth-authorization-server")
       return json(response, 200, {
         issuer: base,
@@ -113,20 +107,22 @@ async function startAuthorizationServer() {
         redirect_uris: [REDIRECT_URL],
         token_endpoint_auth_method: "none",
       });
-    if (path === "/token" && request.method === "POST")
+    if (path === "/token" && request.method === "POST") {
+      const code = new URLSearchParams(body).get("code") ?? "";
       return json(response, 200, {
-        access_token: "access-signed-in",
+        access_token: `access-${code}`,
         token_type: "Bearer",
         expires_in: 3600,
-        refresh_token: "refresh-signed-in",
+        refresh_token: `refresh-${code}`,
       });
+    }
     json(response, 404, {});
   }
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const base = `http://127.0.0.1:${address.port}`;
-  return { base, close: () => new Promise<void>((done) => server.close(() => done())) };
+  return { base, seen, close: () => new Promise<void>((done) => server.close(() => done())) };
 }
 
 function readBody(request: IncomingMessage): Promise<string> {
@@ -145,8 +141,12 @@ function json(response: ServerResponse, status: number, value: unknown) {
   response.end(JSON.stringify(value));
 }
 
-/** Runs one Connect on `store`: the browser page opens, and `finish` says whether the user signs in. */
-async function connect(store: McpOAuthStore, url: string, finish: "sign-in" | "cancel"): Promise<void> {
+async function connect(
+  store: McpOAuthStore,
+  url: string,
+  finish: "sign-in" | "cancel",
+  code = "signed-in",
+): Promise<void> {
   let state: string | null = null;
   const oauth = new McpOAuth({
     storage: store,
@@ -165,7 +165,7 @@ async function connect(store: McpOAuthStore, url: string, finish: "sign-in" | "c
       await assert.rejects(runCauseEffect(signIn.complete()));
       return;
     }
-    assert.equal(oauth.receiveAuthorizationCode(state, "code"), true);
+    assert.equal(oauth.receiveAuthorizationCode(state, code), true);
     await runCauseEffect(signIn.complete());
   } finally {
     await runCauseEffect(oauth.close());
@@ -181,7 +181,6 @@ try {
 
   const current = cipher("current");
 
-  // 1. A registration while every row is unread stays in memory; the file keeps every row.
   const lockedPath = join(root, "locked.json");
   const lockedRows = {
     [NOTION]: encryptRecord("previous", tokens("notion")),
@@ -194,12 +193,10 @@ try {
   await runCauseEffect(locked.write(NOTION, registration("notion")));
   assert.equal(locked.read(NOTION)?.client?.client_id, "notion-client");
   await expectRows(lockedPath, lockedRows);
-  // The failed sign-in clears the record, as `invalidateCredentials("all")` does.
   await runCauseEffect(locked.clear(NOTION));
   await expectRows(lockedPath, lockedRows);
   const registrationKeepsRows = { ok: true, servers: Object.keys(lockedRows).sort() };
 
-  // 2. A completed sign-in replaces that unread row and keeps the other ciphertext.
   await runCauseEffect(locked.write(NOTION, registration("notion")));
   await runCauseEffect(locked.write(NOTION, { ...registration("notion"), ...tokens("notion-new") }));
   assert.deepEqual(locked.read(NOTION)?.tokens, tokens("notion-new").tokens);
@@ -214,7 +211,6 @@ try {
   assert.equal(reread.read(VERCEL), null);
   const completedSignInKeepsOthers = { ok: true, readable: [NOTION], unread: [VERCEL] };
 
-  // 3. A later completed sign-in recovers the remaining unread row without dropping the first.
   await runCauseEffect(reread.write(VERCEL, tokens("vercel-new")));
   const both = new McpOAuthStore(lockedPath, current);
   assert.equal(await Effect.runPromise(both.load()), null);
@@ -222,8 +218,6 @@ try {
   assert.deepEqual(both.read(VERCEL)?.tokens, tokens("vercel-new").tokens);
   const secondSignInRecoversRest = { ok: true, readable: [NOTION, VERCEL].sort() };
 
-  // 4. One unread row among readable ones: the readable row stays, a registration for the unread
-  // server keeps its ciphertext, and only a completed sign-in replaces it.
   const mixedPath = join(root, "mixed.json");
   const stripeRow = encryptRecord("previous", tokens("stripe"));
   await writeEnvelope(mixedPath, { [NOTION]: encryptRecord("current", tokens("notion")), [STRIPE]: stripeRow });
@@ -240,7 +234,6 @@ try {
   assert.deepEqual(mixedAfter.read(STRIPE)?.tokens, tokens("stripe-new").tokens);
   const partialDecrypt = { ok: true, kept: NOTION, recovered: STRIPE };
 
-  // 5. An unparseable file is still replaced by a completed sign-in.
   const corruptPath = join(root, "corrupt.json");
   await writeFile(corruptPath, "{not-json");
   const corrupt = new McpOAuthStore(corruptPath, current);
@@ -249,7 +242,6 @@ try {
   assert.deepEqual(corrupt.read(NOTION)?.tokens, tokens("notion").tokens);
   const corruptReplaced = { ok: true };
 
-  // 6. A file the operating system refuses to read is never replaced. Root reads every file.
   let refusedFile: { ok: boolean; skipped?: string } = { ok: true, skipped: "running as root" };
   if (process.getuid?.() !== 0) {
     const refusedPath = join(root, "refused.json");
@@ -264,8 +256,6 @@ try {
     refusedFile = { ok: true };
   }
 
-  // 7. Connect through the real SDK while every row is unread: a cancel keeps every row, and a
-  // completed sign-in recovers that server and keeps the other row.
   const mcpUrl = `${auth.base}/mcp`;
   const resource = normalizeResource(mcpUrl);
   assert.ok(resource);
@@ -288,8 +278,6 @@ try {
   assert.equal((await servers(connectPath))[VERCEL], connectRows[VERCEL]);
   const connectRecovers = { ok: true, cancelKeptRows: 2, recovered: "local", kept: VERCEL };
 
-  // 8. Connect through the real SDK for the unread server of a mixed file: a cancel keeps both
-  // rows, and the sign-in keeps the readable row.
   const mixedConnectPath = join(root, "mixed-connect.json");
   const mixedConnectRows = {
     [NOTION]: encryptRecord("current", tokens("notion")),
@@ -307,6 +295,49 @@ try {
   assert.equal(afterMixedConnect.read(resource)?.tokens?.access_token, "access-signed-in");
   const mixedConnectRecovers = { ok: true, kept: NOTION, recovered: "local" };
 
+  const work = mcpAccountUrl(mcpUrl, "work");
+  const personal = mcpAccountUrl(mcpUrl, "personal");
+  const workKey = mcpOAuthAccountKey(work);
+  const personalKey = mcpOAuthAccountKey(personal);
+  assert.ok(workKey && personalKey);
+  assert.equal(mcpOAuthAccountKey(mcpUrl), resource);
+  assert.equal(new Set([resource, workKey, personalKey]).size, 3);
+  const accountsPath = join(root, "accounts.json");
+  const accounts = new McpOAuthStore(accountsPath, current);
+  assert.equal(await Effect.runPromise(accounts.load()), null);
+  const sentBefore = auth.seen.length;
+  await connect(accounts, mcpUrl, "sign-in", "plain");
+  await connect(accounts, work, "sign-in", "work");
+  await connect(accounts, personal, "sign-in", "personal");
+  const signedIn = await servers(accountsPath);
+  const third = mcpAccountUrl(mcpUrl, "third");
+  await connect(accounts, third, "cancel");
+  const afterCancel = await servers(accountsPath);
+  for (const [key, row] of Object.entries(signedIn)) assert.equal(afterCancel[key], row);
+  const thirdKey = mcpOAuthAccountKey(third);
+  assert.ok(thirdKey);
+  assert.equal(accounts.read(thirdKey)?.tokens, undefined);
+  const accountsRead = new McpOAuthStore(accountsPath, current);
+  assert.equal(await Effect.runPromise(accountsRead.load()), null);
+  assert.equal(accountsRead.read(resource)?.tokens?.access_token, "access-plain");
+  assert.equal(accountsRead.read(workKey)?.tokens?.access_token, "access-work");
+  assert.equal(accountsRead.read(personalKey)?.tokens?.access_token, "access-personal");
+  await runCauseEffect(accountsRead.clear(workKey));
+  const afterRemove = new McpOAuthStore(accountsPath, current);
+  assert.equal(await Effect.runPromise(afterRemove.load()), null);
+  assert.equal(afterRemove.read(workKey), null);
+  assert.equal(afterRemove.read(resource)?.tokens?.access_token, "access-plain");
+  assert.equal(afterRemove.read(personalKey)?.tokens?.access_token, "access-personal");
+  const sent = auth.seen.slice(sentBefore);
+  assert.ok(sent.some((line) => line.startsWith("/token")));
+  assert.ok(sent.every((line) => !line.includes("account-") && !line.includes("%23")));
+  const accountsSeparate = {
+    ok: true,
+    rows: [resource, workKey, personalKey],
+    afterRemove: [resource, personalKey],
+    requests: sent.length,
+  };
+
   const cases = {
     registrationKeepsRows,
     completedSignInKeepsOthers,
@@ -316,6 +347,7 @@ try {
     refusedFile,
     connectRecovers,
     mixedConnectRecovers,
+    accountsSeparate,
   };
   await writeFile(join(OUT, "report.json"), `${JSON.stringify({ ok: true, cases }, null, 2)}\n`);
   process.stdout.write(`mcp-oauth-store-e2e: ${Object.keys(cases).length} cases passed\n`);

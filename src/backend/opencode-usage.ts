@@ -1,34 +1,228 @@
-// The OpenCode Go quota, read from the endpoint the OpenCode console serves for the Go API key.
-//
-// OpenCode's ACP process does not report a quota, so this is a direct HTTPS request with the key the
-// user pasted into OpenBot. The route is `packages/console/app/src/routes/zen/go/v1/usage.ts` in
-// anomalyco/opencode; it answers `{ usage: { rolling, weekly, monthly } }`, each with an integer
-// `percent` and an ISO `resetsAt`.
-
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { DynamicRecord } from "@openbot/contracts/runtime-values";
 import { Effect, Option, Schema } from "effect";
-import { type AccountRateLimitsReadResult, type AccountRateLimitWindowResult, getRecord, getString } from "./protocol";
+import { OPENCODE_GO_PROVIDER } from "./opencode-config";
+import { openCodeDataDirectory } from "./process-confinement";
+import {
+  type AccountRateLimitsReadResult,
+  type AccountRateLimitWindowResult,
+  bindingWindow,
+  getRecord,
+  getString,
+} from "./protocol";
 
 const OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 
 const OPENCODE_GO_USAGE_TIMEOUT_MS = 10_000;
-/** The Go plan's rolling window. The response carries the reset time but not the length. */
 const ROLLING_WINDOW_MINS = 300;
 const WEEKLY_WINDOW_MINS = 10_080;
 const MONTHLY_WINDOW_MINS = 43_200;
 
 const NO_USAGE: AccountRateLimitsReadResult = { rateLimits: null, rateLimitsByLimitId: null };
 
-/**
- * No key, a key the console rejects, and a key with no Go subscription all read as no usage, so the
- * dock hides the row instead of showing an error for the free catalog.
- */
 class OpenCodeUsageFailed extends Schema.TaggedError<OpenCodeUsageFailed>()("OpenCodeUsageFailed", {
   cause: Schema.Defect(),
 }) {}
 
+const OPENCODE_CONSOLE_URL = "https://opencode.ai/console";
+const OPENCODE_DB_BUSY_TIMEOUT_MS = 100;
+
+export function openCodeDatabasePath(env: NodeJS.ProcessEnv, home?: string): string | null {
+  const databaseFile = env.OPENCODE_DB || "opencode.db";
+  return databaseFile === ":memory:" ? null : resolve(openCodeDataDirectory(env, home), databaseFile);
+}
+
+export function readOpenCodeDatabase<A>(databasePath: string, read: (database: DatabaseSync) => A): A {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    database.exec(`PRAGMA busy_timeout = ${OPENCODE_DB_BUSY_TIMEOUT_MS}`);
+    return read(database);
+  } finally {
+    database.close();
+  }
+}
+
+const AuthFileKey = Schema.Struct({ type: Schema.Literal("api"), key: Schema.String });
+const AuthFile = Schema.Struct({
+  "opencode-go": Schema.optionalKey(Schema.Unknown),
+  opencode: Schema.optionalKey(Schema.Unknown),
+});
+const StoredKey = Schema.Struct({
+  type: Schema.Literal("key"),
+  key: Schema.String,
+  metadata: Schema.optionalKey(Schema.NullOr(Schema.Struct({ server: Schema.optionalKey(Schema.Unknown) }))),
+});
+
 export const readOpenCodeGoUsage = Effect.fn("OpenCode.readGoUsage")(function* (apiKey: string | null) {
-  if (!apiKey) return NO_USAGE;
+  const keys = apiKey ? [apiKey] : yield* readOwnKeys();
+  for (const key of keys) {
+    const usage = yield* readGoUsage(key);
+    if (usage) return usage;
+  }
+  return NO_USAGE;
+});
+
+const readOwnKeys = Effect.fn("OpenCode.readOwnKeys")(function* () {
+  const env = process.env;
+  const dataDirectory = openCodeDataDirectory(env);
+  const inlineAuth = env.OPENCODE_AUTH_CONTENT;
+  const authText =
+    inlineAuth ||
+    (yield* Effect.tryPromise({
+      try: () => readFile(join(dataDirectory, "auth.json"), "utf8"),
+      catch: (cause) => new OpenCodeUsageFailed({ cause }),
+    }).pipe(Effect.orElseSucceed(() => "")));
+  const authFile = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(AuthFile))(authText));
+  const goKey = (authFileApiKey(authFile, "opencode-go")?.key ?? env.OPENCODE_API_KEY)?.trim();
+  const consoleFile = authFileApiKey(authFile, "opencode");
+  const consoleFileKey = consoleFile?.servedByConsole ? consoleFile.key.trim() : undefined;
+  const databasePath = openCodeDatabasePath(env);
+  const consoleKey = inlineAuth || !databasePath ? undefined : yield* readConsoleKey(databasePath);
+  return [...new Set([consoleKey, goKey, consoleFileKey].filter((key): key is string => Boolean(key)))];
+});
+
+const AuthFileEntries = Schema.Record(Schema.String, Schema.Unknown);
+const AuthFileEntry = Schema.Struct({ type: Schema.String });
+
+const readAuthFileProviders = Effect.fn("OpenCode.readAuthFileProviders")(function* (env: NodeJS.ProcessEnv) {
+  const authText =
+    env.OPENCODE_AUTH_CONTENT ||
+    (yield* Effect.try({
+      try: () => readFileSync(join(openCodeDataDirectory(env), "auth.json"), "utf8"),
+      catch: (cause) => new OpenCodeUsageFailed({ cause }),
+    }).pipe(Effect.orElseSucceed(() => "")));
+  const entries = Schema.decodeUnknownOption(Schema.fromJsonString(AuthFileEntries))(authText);
+  if (Option.isNone(entries)) return [];
+  return Object.entries(entries.value)
+    .filter(([, entry]) => Option.isSome(Schema.decodeUnknownOption(AuthFileEntry)(entry)))
+    .map(([provider]) => provider);
+});
+
+const PROVIDER_CREDENTIAL_QUERY = "SELECT 1 FROM credential WHERE integration_id = ? AND active IS NOT 0 LIMIT 1";
+const OTHER_PROVIDER_CREDENTIAL_QUERY =
+  "SELECT 1 FROM credential WHERE integration_id != ? AND active IS NOT 0 LIMIT 1";
+
+const hasStoredCredential = Effect.fn("OpenCode.hasStoredCredential")(function* (
+  env: NodeJS.ProcessEnv,
+  query: string,
+  provider: string,
+) {
+  const databasePath = openCodeDatabasePath(env);
+  if (env.OPENCODE_AUTH_CONTENT || !databasePath) return false;
+  return yield* Effect.try({
+    try: () => readOpenCodeDatabase(databasePath, (database) => database.prepare(query).get(provider) !== undefined),
+    catch: (cause) => new OpenCodeUsageFailed({ cause }),
+  }).pipe(Effect.orElseSucceed(() => false));
+});
+
+export const hasOpenCodeProviderKey = Effect.fn("OpenCode.hasProviderKey")(function* (
+  provider: string,
+  env: NodeJS.ProcessEnv,
+) {
+  if ((yield* readAuthFileProviders(env)).includes(provider)) return true;
+  return yield* hasStoredCredential(env, PROVIDER_CREDENTIAL_QUERY, provider);
+});
+
+function hasProviderKeyVariable(env: NodeJS.ProcessEnv): boolean {
+  return Object.entries(env).some(([name, value]) => name.toUpperCase().endsWith("_API_KEY") && Boolean(value?.trim()));
+}
+
+export const hasOpenCodeMediaSignIn = Effect.fn("OpenCode.hasMediaSignIn")(function* (env: NodeJS.ProcessEnv) {
+  if (hasProviderKeyVariable(env)) return true;
+  if ((yield* readAuthFileProviders(env)).some((provider) => provider !== OPENCODE_GO_PROVIDER)) return true;
+  return yield* hasStoredCredential(env, OTHER_PROVIDER_CREDENTIAL_QUERY, OPENCODE_GO_PROVIDER);
+});
+
+const RefusedTurn = Schema.Struct({
+  error: Schema.Struct({ type: Schema.Literal("provider.auth"), status: Schema.Finite }),
+});
+
+export const readOpenCodeRefusalStatus = Effect.fn("OpenCode.readRefusalStatus")(function* (
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const databasePath = openCodeDatabasePath(env);
+  if (!databasePath) return null;
+  const row = yield* Effect.try({
+    try: () =>
+      readOpenCodeDatabase(databasePath, (database) =>
+        database
+          .prepare("SELECT data FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT 1")
+          .get(sessionId),
+      ),
+    catch: (cause) => new OpenCodeUsageFailed({ cause }),
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  const refused = Schema.decodeUnknownOption(Schema.fromJsonString(RefusedTurn))(row?.data);
+  return Option.isSome(refused) ? refused.value.error.status : null;
+});
+
+interface AuthFileApiKey {
+  readonly key: string;
+  readonly servedByConsole: boolean;
+}
+
+function authFileApiKey(
+  file: typeof AuthFile.Type | undefined,
+  integration: "opencode" | "opencode-go",
+): AuthFileApiKey | undefined {
+  const entry = file?.[integration];
+  const decoded = Schema.decodeUnknownOption(AuthFileKey)(entry);
+  if (Option.isNone(decoded)) return undefined;
+  return {
+    key: decoded.value.key,
+    servedByConsole: servedByOpenCodeConsole(getRecord(entry, "metadata")?.server),
+  };
+}
+
+function servedByOpenCodeConsole(server: unknown): boolean {
+  if (typeof server !== "string") return true;
+  const url = URL.parse(server);
+  return url !== null && `${url.origin}${url.pathname.replace(/\/+$/u, "")}` === OPENCODE_CONSOLE_URL;
+}
+
+function newestStoredKey(databasePath: string, integration: string) {
+  const row = readOpenCodeDatabase(databasePath, (database) =>
+    database
+      .prepare(
+        `SELECT value FROM credential
+         WHERE integration_id = ? AND active IS NOT 0
+         ORDER BY active DESC, time_created DESC, id DESC LIMIT 1`,
+      )
+      .get(integration),
+  );
+  return Schema.decodeUnknownOption(Schema.fromJsonString(StoredKey))(row?.value);
+}
+
+export const readOpenCodeStoredKey = Effect.fn("OpenCode.readStoredKey")(function* (
+  integration: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const databasePath = openCodeDatabasePath(env);
+  if (!databasePath) return null;
+  return yield* Effect.try({
+    try: () => {
+      const stored = newestStoredKey(databasePath, integration);
+      return Option.isSome(stored) ? stored.value.key.trim() || null : null;
+    },
+    catch: (cause) => new OpenCodeUsageFailed({ cause }),
+  }).pipe(Effect.orElseSucceed(() => null));
+});
+
+const readConsoleKey = Effect.fn("OpenCode.readConsoleKey")(function* (databasePath: string) {
+  return yield* Effect.try({
+    try: () => {
+      const stored = newestStoredKey(databasePath, "opencode");
+      if (Option.isNone(stored) || !servedByOpenCodeConsole(stored.value.metadata?.server)) return undefined;
+      return stored.value.key.trim() || undefined;
+    },
+    catch: (cause) => new OpenCodeUsageFailed({ cause }),
+  }).pipe(Effect.orElseSucceed(() => undefined));
+});
+
+const readGoUsage = Effect.fn("OpenCode.readGoUsageWithKey")(function* (apiKey: string) {
   return yield* Effect.acquireUseRelease(
     Effect.sync(() => new AbortController()),
     (controller) =>
@@ -41,7 +235,7 @@ export const readOpenCodeGoUsage = Effect.fn("OpenCode.readGoUsage")(function* (
             }),
           catch: (cause) => new OpenCodeUsageFailed({ cause }),
         });
-        if (response.status === 401 || response.status === 403) return NO_USAGE;
+        if (response.status === 401 || response.status === 403) return null;
         if (!response.ok)
           return yield* new OpenCodeUsageFailed({
             cause: new Error(`OpenCode Go usage returned HTTP ${response.status}.`),
@@ -58,11 +252,6 @@ export const readOpenCodeGoUsage = Effect.fn("OpenCode.readGoUsage")(function* (
 
 const UsageWindow = Schema.Struct({ percent: Schema.Finite, resetsAt: Schema.NullOr(Schema.String) });
 
-/**
- * The account usage contract holds two windows, so the monthly and weekly readings share the second
- * one: whichever is closer to its limit, since that is the one that stops a turn first. When both
- * are spent, the one that resets later, since turns stay stopped until then.
- */
 function openCodeGoRateLimits(value: unknown): AccountRateLimitsReadResult {
   const usage = getRecord(value, "usage");
   const rolling = usageWindow(getRecord(usage, "rolling"), ROLLING_WINDOW_MINS);
@@ -70,22 +259,12 @@ function openCodeGoRateLimits(value: unknown): AccountRateLimitsReadResult {
   const monthly = usageWindow(getRecord(usage, "monthly"), MONTHLY_WINDOW_MINS);
   const secondary = weekly && monthly ? bindingWindow(weekly, monthly) : (weekly ?? monthly);
   if (!rolling && !secondary) return NO_USAGE;
+  const tertiary = weekly && monthly ? (secondary === weekly ? monthly : weekly) : undefined;
   return {
     rateLimits: { limitId: "opencode", primary: rolling, secondary },
+    ...(tertiary ? { tertiary } : {}),
     rateLimitsByLimitId: null,
   };
-}
-
-function bindingWindow<T extends { usedPercent: number; resetsAt?: number | null | undefined }>(
-  weekly: T,
-  monthly: T,
-): T {
-  if (weekly.usedPercent >= 100 && monthly.usedPercent >= 100) {
-    return (monthly.resetsAt ?? Number.POSITIVE_INFINITY) >= (weekly.resetsAt ?? Number.POSITIVE_INFINITY)
-      ? monthly
-      : weekly;
-  }
-  return monthly.usedPercent > weekly.usedPercent ? monthly : weekly;
 }
 
 function usageWindow(

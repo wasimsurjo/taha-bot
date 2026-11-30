@@ -1,23 +1,28 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, readFile, rename } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   isCompleteSectionOrder,
+  SIDEBAR_FOLDER_LEVELS,
   SIDEBAR_PEOPLE_SECTION_ID,
   SIDEBAR_UNASSIGNED_SECTION_ID,
   type SidebarLayoutAction,
   type SidebarLayoutSnapshot,
   type SidebarSection,
+  sidebarFolderAncestors,
+  sidebarFolderHeight,
+  sidebarFolderParents,
+  sidebarFolderTreeOrder,
 } from "@openbot/contracts/ipc";
 import { isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
 import { isUuidV4, legacyAgentId } from "@openbot/contracts/validation";
 import { sourceText } from "@openbot/i18n/source";
-import { Effect, Exit, Result, Semaphore } from "effect";
+import { Clock, Effect, Exit, Semaphore } from "effect";
 import { writeFileAtomically } from "./atomic-json-file";
-import { isMissingFileError } from "./file-errors";
 import { StoredStateFailure, storedIO, storedSync } from "./stored-state-effects";
+import { readVersionedJsonFile, type VersionedJsonFormat } from "./versioned-json-store";
 
 interface StoredSidebarLayout extends SidebarLayoutSnapshot {
   version: 2;
@@ -39,38 +44,41 @@ const DEFAULT_LAYOUT: SidebarLayoutSnapshot = {
   agentOrder: [],
 };
 
+const SIDEBAR_LAYOUT_FORMAT: VersionedJsonFormat<SidebarLayoutSnapshot> = {
+  current: 2,
+  releases: {
+    1: (file) => {
+      if (!isLegacyStoredSidebarLayout(file)) throw new Error("Invalid sidebar layout state.");
+      return withFolderTree({ ...snapshotFromLegacyStored(file), agentOrder: [] });
+    },
+    2: (file) => {
+      if (!isStoredSidebarLayout(file)) throw new Error("Invalid sidebar layout state.");
+      return snapshotFromStored(file);
+    },
+  },
+};
+
 export class SidebarLayoutStore extends EventEmitter<SidebarLayoutStoreEvents> {
   readonly #path: string;
+  #writePath: string;
   #layout = structuredClone(DEFAULT_LAYOUT);
   readonly #operationQueue = Semaphore.makeUnsafe(1);
 
   constructor(path: string) {
     super();
     this.#path = path;
+    this.#writePath = path;
   }
 
   initialize() {
     return Effect.gen({ self: this }, function* () {
       yield* storedIO(() => mkdir(dirname(this.#path), { recursive: true, mode: 0o700 }));
-      const loaded = yield* Effect.result(
-        Effect.gen({ self: this }, function* () {
-          const contents = yield* storedIO(() => readFile(this.#path, "utf8"));
-          return yield* storedSync(() => {
-            const parsed = JSON.parse(contents);
-            if (isStoredSidebarLayout(parsed)) return snapshotFromStored(parsed);
-            if (isLegacyStoredSidebarLayout(parsed)) return { ...snapshotFromLegacyStored(parsed), agentOrder: [] };
-            throw new Error("Invalid sidebar layout state.");
-          });
-        }),
-      );
-      if (Result.isSuccess(loaded)) {
-        this.#layout = loaded.success;
-        return;
-      }
-      if (isMissingFileError(loaded.failure.cause)) return;
-      const backupPath = `${this.#path}.corrupt-${Date.now()}`;
-      yield* storedIO(() => rename(this.#path, backupPath)).pipe(Effect.catch(() => Effect.void));
-      this.#layout = structuredClone(DEFAULT_LAYOUT);
+      const loaded = yield* readVersionedJsonFile(this.#path, SIDEBAR_LAYOUT_FORMAT);
+      this.#writePath = loaded.writePath;
+      this.#layout =
+        loaded.state === "damaged" || loaded.state === "missing"
+          ? { ...structuredClone(DEFAULT_LAYOUT), revision: yield* Clock.currentTimeMillis }
+          : (loaded.value ?? structuredClone(DEFAULT_LAYOUT));
     });
   }
 
@@ -174,13 +182,6 @@ export class SidebarLayoutStore extends EventEmitter<SidebarLayoutStoreEvents> {
     );
   }
 
-  /**
-   * Drops the agents that are gone -- but renames the ones that only look gone first. This layout is a
-   * JSON file outside the database, so migration v13 renamed every agent in SQLite and left the sidebar
-   * still filing them under `bot-<uuid>`. Filtering straight against the new roster would read that as
-   * "these agents no longer exist" and commit the deletion, so a user with a dozen agents in named groups
-   * comes back to all of them unassigned, in an order they never chose, with nothing to undo it.
-   */
   reconcileAgents(agentIds: ReadonlySet<string>): Effect.Effect<SidebarLayoutSnapshot, StoredStateFailure> {
     return this.#enqueue(
       Effect.gen({ self: this }, function* () {
@@ -189,16 +190,8 @@ export class SidebarLayoutStore extends EventEmitter<SidebarLayoutStoreEvents> {
           const legacyId = legacyAgentId(agentId);
           if (legacyId !== agentId) renamedFrom.set(legacyId, agentId);
         }
-        // An id still in the roster answers for itself, which is why that test comes first: v13 declines to
-        // rename onto an id that is taken, so an agent spelled `bot-<uuid>` can be sitting beside the
-        // `agent-<uuid>` it would otherwise have become, and this entry belongs to the one the user filed.
         const currentId = (agentId: string) =>
           agentIds.has(agentId) ? agentId : (renamedFrom.get(agentId) ?? agentId);
-        // Two entries can land on one id -- the layout can hold a `bot-<uuid>` the user filed before the
-        // upgrade beside the `agent-<uuid>` it became -- and the layout is validated on the way back in.
-        // An unmerged pair leaves the same agent twice in `agentOrder`, the file is rejected on the next
-        // launch, and the user's sections and ordering are reset. The entry already spelled the way the
-        // roster spells it is the one the user filed most recently, so it wins.
         const agentAssignments: Record<string, string> = {};
         for (const [agentId, sectionId] of Object.entries(this.#layout.agentAssignments)) {
           const id = currentId(agentId);
@@ -230,7 +223,7 @@ export class SidebarLayoutStore extends EventEmitter<SidebarLayoutStoreEvents> {
 
   #commit = Effect.fn("SidebarLayout.commit")(function* (this: SidebarLayoutStore, next: SidebarLayoutSnapshot) {
     const stored: StoredSidebarLayout = { version: 2, ...next };
-    yield* writeFileAtomically(this.#path, `${JSON.stringify(stored)}\n`).pipe(
+    yield* writeFileAtomically(this.#writePath, `${JSON.stringify(stored)}\n`).pipe(
       Effect.mapError(({ cause }) => new StoredStateFailure({ cause })),
     );
     this.#layout = next;
@@ -243,6 +236,29 @@ function applySidebarLayoutAction(
   action: SidebarLayoutAction,
   agentIds: ReadonlySet<string>,
 ): SidebarLayoutSnapshot {
+  const next = applyFlatSidebarLayoutAction(current, action, agentIds);
+  if (next === current) return current;
+  const normalized = withFolderTree(next);
+  return action.type === "move" && arraysEqual(normalized.order, current.order) ? current : normalized;
+}
+
+function withFolderTree(layout: SidebarLayoutSnapshot): SidebarLayoutSnapshot {
+  const parents = sidebarFolderParents(layout);
+  return {
+    ...layout,
+    sections: layout.sections.map(({ id, name }) => {
+      const parentId = parents.get(id);
+      return parentId === undefined ? { id, name } : { id, name, parentId };
+    }),
+    order: sidebarFolderTreeOrder(layout.order, parents),
+  };
+}
+
+function applyFlatSidebarLayoutAction(
+  current: SidebarLayoutSnapshot,
+  action: SidebarLayoutAction,
+  agentIds: ReadonlySet<string>,
+): SidebarLayoutSnapshot {
   switch (action.type) {
     case "create": {
       if (current.sections.length >= INPUT_LIMITS.sidebarSections) {
@@ -250,7 +266,15 @@ function applySidebarLayoutAction(
       }
       const name = validSectionName(action.name, current.sections);
       if (action.agentId !== undefined && !agentIds.has(action.agentId)) throw new Error("Unknown agent.");
-      const section: SidebarSection = { id: randomUUID(), name };
+      if (action.parentId !== undefined) {
+        requireCustomSection(current, action.parentId);
+        if (folderDepth(current, action.parentId) + 1 >= SIDEBAR_FOLDER_LEVELS)
+          throw new Error(sourceText("error.backend.sidebarFolderTooDeep"));
+      }
+      const section: SidebarSection =
+        action.parentId === undefined
+          ? { id: randomUUID(), name }
+          : { id: randomUUID(), name, parentId: action.parentId };
       return {
         revision: current.revision + 1,
         sections: [...current.sections, section],
@@ -279,15 +303,54 @@ function applySidebarLayoutAction(
     }
     case "delete": {
       requireCustomSection(current, action.sectionId);
+      const parentId = sidebarFolderParents(current).get(action.sectionId);
       return {
         revision: current.revision + 1,
-        sections: current.sections.filter((section) => section.id !== action.sectionId),
+        sections: current.sections
+          .filter((section) => section.id !== action.sectionId)
+          .map((section) => (section.parentId === action.sectionId ? withParent(section, parentId) : section)),
         order: current.order.filter((sectionId) => sectionId !== action.sectionId),
         agentAssignments: Object.fromEntries(
-          Object.entries(current.agentAssignments).filter(([, sectionId]) => sectionId !== action.sectionId),
+          Object.entries(current.agentAssignments).flatMap(([agentId, sectionId]) => {
+            if (sectionId !== action.sectionId) return [[agentId, sectionId]];
+            return parentId === undefined ? [] : [[agentId, parentId]];
+          }),
         ),
         agentOrder: [...current.agentOrder],
       };
+    }
+    case "nest": {
+      if (action.sectionId === SIDEBAR_PEOPLE_SECTION_ID || action.sectionId === SIDEBAR_UNASSIGNED_SECTION_ID) {
+        if (action.parentId !== null) throw new Error(sourceText("error.backend.sidebarFolderMoveInvalid"));
+      } else requireCustomSection(current, action.sectionId);
+      const parents = sidebarFolderParents(current);
+      if (action.parentId !== null) {
+        requireCustomSection(current, action.parentId);
+        if (
+          action.parentId === action.sectionId ||
+          sidebarFolderAncestors(parents, action.parentId).includes(action.sectionId)
+        )
+          throw new Error(sourceText("error.backend.sidebarFolderMoveInvalid"));
+      }
+      const depth = action.parentId === null ? 0 : folderDepth(current, action.parentId) + 1;
+      if (depth + sidebarFolderHeight(parents, action.sectionId) >= SIDEBAR_FOLDER_LEVELS)
+        throw new Error(sourceText("error.backend.sidebarFolderTooDeep"));
+      if (action.beforeSectionId !== null) {
+        if (action.beforeSectionId === action.sectionId || !current.order.includes(action.beforeSectionId))
+          throw new Error("Unknown sidebar section order target.");
+        if ((parents.get(action.beforeSectionId) ?? null) !== action.parentId)
+          throw new Error(sourceText("error.backend.sidebarFolderMoveInvalid"));
+      }
+      const order = current.order.filter((sectionId) => sectionId !== action.sectionId);
+      const insertionIndex = action.beforeSectionId === null ? order.length : order.indexOf(action.beforeSectionId);
+      order.splice(insertionIndex, 0, action.sectionId);
+      const sections = current.sections.map((section) =>
+        section.id === action.sectionId ? withParent(section, action.parentId ?? undefined) : section,
+      );
+      const next = withFolderTree({ ...current, sections, order });
+      if (arraysEqual(next.order, current.order) && (parents.get(action.sectionId) ?? null) === action.parentId)
+        return current;
+      return { ...next, revision: current.revision + 1 };
     }
     case "move": {
       const index = current.order.indexOf(action.sectionId);
@@ -373,6 +436,16 @@ function validSectionName(name: string, existing: readonly SidebarSection[]): st
   return trimmed;
 }
 
+function withParent(section: SidebarSection, parentId: string | undefined): SidebarSection {
+  return parentId === undefined
+    ? { id: section.id, name: section.name }
+    : { id: section.id, name: section.name, parentId };
+}
+
+function folderDepth(layout: SidebarLayoutSnapshot, sectionId: string): number {
+  return sidebarFolderAncestors(sidebarFolderParents(layout), sectionId).length;
+}
+
 function requireCustomSection(layout: SidebarLayoutSnapshot, sectionId: string): SidebarSection {
   const section = layout.sections.find((candidate) => candidate.id === sectionId);
   if (!section) throw new Error("Unknown sidebar section.");
@@ -422,20 +495,24 @@ function isStoredSidebarLayoutBody(value: unknown): boolean {
 }
 
 function snapshotFromStored(stored: StoredSidebarLayout): SidebarLayoutSnapshot {
-  return {
+  return withFolderTree({
     revision: stored.revision,
-    sections: stored.sections.map((section) => ({ ...section })),
+    sections: stored.sections.map(storedSection),
     order: [...stored.order],
     agentAssignments: { ...stored.agentAssignments },
     agentOrder: [...stored.agentOrder],
-  };
+  });
 }
 
 function snapshotFromLegacyStored(stored: LegacyStoredSidebarLayout): Omit<SidebarLayoutSnapshot, "agentOrder"> {
   return {
     revision: stored.revision,
-    sections: stored.sections.map((section) => ({ ...section })),
+    sections: stored.sections.map(storedSection),
     order: [...stored.order],
     agentAssignments: { ...stored.agentAssignments },
   };
+}
+
+function storedSection({ id, name, parentId }: SidebarSection): SidebarSection {
+  return isString(parentId) ? { id, name, parentId } : { id, name };
 }

@@ -1,48 +1,140 @@
-/**
- * The story data of the workflows: the catalogs that the host gives the nodes, the results that a
- * story run records, the field values that the stories open with, and the example workflows with
- * their runs and versions. The nodes have no data of their own.
- */
-
-import type {
-  RoutineSchedule,
-  WorkflowGraph,
-  WorkflowRunDetail,
-  WorkflowStep,
-  WorkflowVersion,
+import {
+  type RoutineSchedule,
+  WORKFLOW_MEDIA_MODELS,
+  type WorkflowGitHubDelivery,
+  type WorkflowGitHubHistory,
+  type WorkflowGitHubItem,
+  type WorkflowGraph,
+  type WorkflowRunDetail,
+  type WorkflowStep,
+  type WorkflowVersion,
 } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
-import type { WorkflowCatalogs } from "@openbot/ui/features/workflows/workflow-model";
+import { EMPTY_GITHUB_HISTORY, type WorkflowGitHubCanvas } from "@openbot/ui/features/workflows/workflow-github";
+import type { WorkflowCatalogs, WorkflowImageModel } from "@openbot/ui/features/workflows/workflow-model";
 import type { WorkflowRunView } from "@openbot/ui/features/workflows/workflow-run-view";
 import { FILES_ROWS } from "./files-fixtures";
-import { STORY_AGENTS, STORY_MODELS, STORY_TEAM_MEMBERS } from "./fixtures";
+import { STORY_AGENT_STATUS, STORY_AGENTS, STORY_MODELS, STORY_TEAM_MEMBERS } from "./fixtures";
 
-/** The images of the story files. An image step draws them in turn. */
 export const STORY_IMAGES = FILES_ROWS.filter((file) => file.previewKind === "image" && file.previewUrl);
 
 const STORY_CONNECTION = "story-team";
 
+const STORY_VIDEO_OPTIONS = {
+  aspects: ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+  options: [{ name: "generate_audio", kind: "switch", values: ["off", "on"], default: "on" }],
+  inputs: ["frames", "references"],
+} as const satisfies Partial<WorkflowImageModel>;
+
+const storySeconds = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+
+const STORY_SEEDANCE = {
+  durations: storySeconds(4, 15),
+  resolutions: ["480p", "720p", "1080p", "4K"],
+  options: [
+    { name: "mode", kind: "choice", values: ["std", "fast"], default: "std" },
+    {
+      name: "genre",
+      kind: "choice",
+      values: ["auto", "action", "horror", "comedy", "noir", "drama", "epic"],
+      default: "auto",
+    },
+    { name: "generate_audio", kind: "switch", values: ["off", "on"], default: "on" },
+  ],
+  inputs: ["frames", "references", "videos", "audios"],
+} as const satisfies Partial<WorkflowImageModel>;
+
+const STORY_KLING = {
+  aspects: ["1:1", "16:9", "9:16", "21:9"],
+  durations: storySeconds(3, 30),
+  options: [
+    {
+      name: "mode",
+      kind: "choice",
+      values: ["text-to-video", "image-to-video", "reference-to-video"],
+      default: "text-to-video",
+    },
+  ],
+  inputs: ["frames", "references", "videos"],
+  modes: [
+    { value: "text-to-video", inputs: [] },
+    { value: "image-to-video", inputs: ["frames"] },
+    { value: "reference-to-video", inputs: ["references", "videos"] },
+  ],
+} as const satisfies Partial<WorkflowImageModel>;
+
+type StoryLiveSettings = Partial<
+  Pick<WorkflowImageModel, "aspects" | "durations" | "resolutions" | "options" | "inputs" | "modes">
+>;
+const STORY_LIVE_MODELS: Readonly<Record<string, StoryLiveSettings>> = {
+  "higgsfield-seedance_2_0": STORY_SEEDANCE,
+  "higgsfield-kling4_0": STORY_KLING,
+};
+
 export const STORY_CATALOGS: WorkflowCatalogs = {
   agents: STORY_AGENTS,
   models: STORY_MODELS,
+  status: STORY_AGENT_STATUS,
   places: ["market", "general", "research"].map((placeId) => ({
     connectionId: STORY_CONNECTION,
     placeId,
     label: `#${placeId}`,
+    platform: "slack" as const,
+    connection: "Northwind",
+    name: `#${placeId}`,
   })),
+  channels: [
+    { id: "story-channel-launch", name: "launch" },
+    { id: "story-channel-support", name: "support" },
+  ],
+  mediaSize: true,
+  agentFiles: true,
+  mediaPrice: async (request) => {
+    const silent = request.options?.some((option) => option.name === "generate_audio" && option.value === "off");
+    return { credits: request.kind === "video" ? request.duration * (silent ? 2 : 2.5) : 1.5 };
+  },
   imageModels: [
-    { id: "gpt-image", name: "GPT Image", provider: "codex", maker: "OpenAI" },
-    { id: "nano-banana", name: "Nano Banana", provider: "antigravity", maker: "Google" },
-    { id: "grok-imagine", name: "Grok Imagine", provider: "grok", maker: "xAI" },
+    {
+      id: "gpt-image",
+      name: "GPT Image",
+      provider: "codex",
+      maker: "OpenAI",
+      subscription: "ChatGPT",
+      kinds: ["image"],
+      voices: false,
+      accounts: [
+        { id: "default", label: "Personal", email: "ada@example.com", state: "connected", message: null },
+        { id: "a0123456789abcdef", label: "Work", email: "ada@northwind.example", state: "connected", message: null },
+      ],
+    },
+    {
+      id: "nano-banana",
+      name: "Nano Banana",
+      provider: "antigravity",
+      maker: "Google",
+      subscription: "Google AI",
+      kinds: ["image"],
+      voices: false,
+    },
+    {
+      id: "grok-imagine",
+      name: "Grok Imagine",
+      provider: "grok",
+      maker: "xAI",
+      subscription: "Grok",
+      kinds: ["image", "video"],
+      voices: true,
+    },
+    ...WORKFLOW_MEDIA_MODELS.flatMap((model) => {
+      if (model.provider !== "sunra" && model.provider !== "higgsfield") return [];
+      if (model.provider !== "higgsfield" || !model.kinds.includes("video")) return [model];
+      return [{ ...model, ...STORY_VIDEO_OPTIONS, ...STORY_LIVE_MODELS[model.id] }];
+    }),
   ],
   files: FILES_ROWS,
   self: STORY_TEAM_MEMBERS.find((member) => member.id === "member-self")?.name ?? undefined,
 };
 
-/** The catalogs as the board reads them. */
-export const storyCatalogs = () => STORY_CATALOGS;
-
-/** A time today, as an ISO string, for the results that a story opens with. */
 export function todayAt(hours: number, minutes: number): string {
   const time = new Date();
   time.setHours(hours, minutes, 0, 0);
@@ -55,10 +147,6 @@ export const AGENT_RESULT =
 export const LLM_RESULT =
   "Atlas: agent workspace for small teams. Launched 22 Oct. From €12 a seat. Adds a Slack connector. Watch: price is under ours for teams of 3–10.";
 
-/**
- * What a story run of each kind of step records. An image step records the next story image, and an
- * approval step records the answer of the user.
- */
 export const STEP_ANSWER: Partial<Record<string, string>> = {
   agent: AGENT_RESULT,
   llm: LLM_RESULT,
@@ -68,11 +156,9 @@ export const STEP_ANSWER: Partial<Record<string, string>> = {
   output: "Posted to #market at 09:14.",
 };
 
-/** The field values that the stories open with, as the user typed them. */
 export const STORY_SEED = {
   agentId: "research",
   schedule: { kind: "weekdays", time: "09:00" } satisfies RoutineSchedule,
-  /** The next run of the schedule: Monday 26 October, 09:00. */
   nextRun: new Date(2026, 9, 26, 9, 0).toISOString(),
   rule: "The report names a new competitor",
   question: "Post the report to #market?",
@@ -80,37 +166,26 @@ export const STORY_SEED = {
   title: "Competitor watch",
 };
 
-/** A placeholder webhook address: the stories have no webhook service. */
 export const storyWebhook = (id: string) => `https://hooks.openbot.run/wf/${id}`;
 
-/* ------------------------------------------------------------ Workflows */
-
-/** A saved version of a story workflow, with the graph that its preview shows. */
 interface StoryVersion {
   version: WorkflowVersion;
   graph: WorkflowGraph;
 }
 
-/** A workflow that a canvas story opens with. */
 export interface StoryWorkflow {
   id: string;
   title: string;
   graph: WorkflowGraph;
-  /** Runs from before the story. The story host shows them; the preview mock does not know them. */
   runs?: WorkflowRunView;
-  /** Versions from before the story, newest first. */
   versions?: readonly StoryVersion[];
+  github?: WorkflowGitHubHistory;
 }
 
 const COLUMN = 460;
 
-/** A story time in October 2026, as an ISO string. */
 const octoberAt = (day: number, hours: number, minutes: number) => new Date(2026, 9, day, hours, minutes).toISOString();
 
-/**
- * Competitor watch, with every node type: the inputs on the left, an agent that does the research,
- * two direct model calls that write, an image step, and an agent that posts the result.
- */
 const COMPETITOR_WATCH: WorkflowGraph = {
   nodes: [
     { kind: "text", id: "h-inputs", at: { x: 0, y: -96 }, fields: { text: "INPUTS", size: "lg", bold: true } },
@@ -192,7 +267,6 @@ const COMPETITOR_WATCH: WorkflowGraph = {
   strokes: [],
 };
 
-/** New competitor alert: a branch on what the research found, and an approval before the post. */
 const NEW_COMPETITOR_ALERT: WorkflowGraph = {
   nodes: [
     {
@@ -240,10 +314,6 @@ const NEW_COMPETITOR_ALERT: WorkflowGraph = {
   strokes: [],
 };
 
-/**
- * When each step of Competitor watch starts and ends, as parts of the run's duration. The inputs end
- * at once; the steps after them wait for their inputs.
- */
 const COMPETITOR_WATCH_TIMING: Record<string, readonly [start: number, end: number]> = {
   start: [0, 0],
   brief: [0, 0],
@@ -256,7 +326,6 @@ const COMPETITOR_WATCH_TIMING: Record<string, readonly [start: number, end: numb
   publish: [0.92, 1],
 };
 
-/** What each step of Competitor watch answers in a new run. Prompt and asset steps answer nothing. */
 const COMPETITOR_WATCH_ANSWERS = {
   start: STEP_ANSWER.trigger ?? "",
   research: AGENT_RESULT,
@@ -266,7 +335,6 @@ const COMPETITOR_WATCH_ANSWERS = {
   publish: "Posted to #market at 09:14. 3 people reacted.",
 };
 
-/** One step of a story run. A step that ran alone has no run. */
 function storyStep(
   graph: WorkflowGraph,
   workflowId: string,
@@ -293,7 +361,6 @@ function storyStep(
   };
 }
 
-/** A story run of Competitor watch that ended. Each node in `results` ran; its value is its output or a failure. */
 function competitorWatchRun(input: {
   workflowId: string;
   number: number;
@@ -336,7 +403,6 @@ function competitorWatchRun(input: {
   };
 }
 
-/** The steps of Competitor watch that the user ran alone after run 2: the cover three times, the headline once. */
 const COMPETITOR_WATCH_TRIES: Record<string, readonly { at: string; value: string }[]> = {
   cover: [
     { at: octoberAt(21, 9, 40), value: "launch-timeline.png" },
@@ -346,10 +412,6 @@ const COMPETITOR_WATCH_TRIES: Record<string, readonly { at: string; value: strin
   headline: [{ at: octoberAt(21, 9, 35), value: "Atlas undercuts us for small teams" }],
 };
 
-/**
- * The run history of Competitor watch: two scheduled runs and the steps that ran alone after them.
- * With `last`, a third run ended just now, with each step done or with the summary failed.
- */
 function competitorWatchRuns(workflowId: string, last?: "done" | "failed"): WorkflowRunView {
   const runs = [
     competitorWatchRun({
@@ -404,7 +466,6 @@ function competitorWatchRuns(workflowId: string, last?: "done" | "failed"): Work
           summary: failed ? { error: sourceText("error.workflow.modelFailed") } : COMPETITOR_WATCH_ANSWERS.summary,
           headline: COMPETITOR_WATCH_ANSWERS.headline,
           cover: COMPETITOR_WATCH_ANSWERS.cover,
-          // Publish does not start without the summary.
           ...(failed ? {} : { publish: COMPETITOR_WATCH_ANSWERS.publish }),
         },
       }),
@@ -431,7 +492,6 @@ function competitorWatchRuns(workflowId: string, last?: "done" | "failed"): Work
   };
 }
 
-/** The graph without some nodes and their connections. */
 function withoutNodes(graph: WorkflowGraph, ids: readonly string[]): WorkflowGraph {
   const gone = new Set(ids);
   return {
@@ -441,11 +501,9 @@ function withoutNodes(graph: WorkflowGraph, ids: readonly string[]): WorkflowGra
   };
 }
 
-/** A time today, but not after now, so that a story version is never newer than a version the story saves. */
 const earlierToday = (hours: number, minutes: number) =>
   new Date(Math.min(Date.parse(todayAt(hours, minutes)), Date.now() - 60_000)).toISOString();
 
-/** The auto-saved versions of Competitor watch, newest first. The column headings came last, one column at a time. */
 function competitorWatchVersions(): StoryVersion[] {
   return [
     { at: earlierToday(11, 30), without: ["h-publish"] },
@@ -457,7 +515,6 @@ function competitorWatchVersions(): StoryVersion[] {
   }));
 }
 
-/** Competitor watch with its run history and versions. `last` adds a run that ended just now. */
 export function competitorWatch(last?: "done" | "failed"): StoryWorkflow {
   const id = "competitor-watch";
   return {
@@ -469,9 +526,212 @@ export function competitorWatch(last?: "done" | "failed"): StoryWorkflow {
   };
 }
 
-/** New competitor alert, which never ran. */
 export const newCompetitorAlert = (): StoryWorkflow => ({
   id: "new-competitor-alert",
   title: "New competitor alert",
   graph: NEW_COMPETITOR_ALERT,
 });
+
+export const higgsfieldVideo = (): StoryWorkflow => ({
+  id: "launch-teaser",
+  title: "Launch teaser",
+  graph: {
+    nodes: [
+      {
+        kind: "image",
+        id: "teaser",
+        at: { x: 0, y: 0 },
+        fields: {
+          media: "video",
+          model: "higgsfield-seedance_2_0",
+          prompt: "A slow push-in on the product window at dusk, soft city sounds",
+          aspect: "21:9",
+          duration: 5,
+          resolution: "720p",
+        },
+      },
+    ],
+    edges: [],
+    strokes: [],
+  },
+});
+
+const TRIAGE_REPOSITORY = "openbot-preview/app";
+
+const GITHUB_TRIAGE: WorkflowGraph = {
+  nodes: [
+    {
+      kind: "trigger",
+      id: "comment",
+      at: { x: 0, y: 40 },
+      fields: { trigger: "github", repository: TRIAGE_REPOSITORY, event: "comment", filters: "notBot" },
+    },
+    {
+      kind: "agent",
+      id: "triage",
+      at: { x: 420, y: 0 },
+      fields: {
+        agentId: "research",
+        task: "Read the comment and the issue, find the likely cause, and answer in 5 lines",
+      },
+    },
+    {
+      kind: "output",
+      id: "answer",
+      at: { x: 840, y: -120 },
+      fields: { target: "github", action: "comment" },
+    },
+    {
+      kind: "output",
+      id: "label",
+      at: { x: 840, y: 240 },
+      fields: { target: "github", action: "label.add", labelsFrom: "agent", labels: "bug\nenhancement" },
+    },
+  ],
+  edges: [
+    { id: "comment>triage:text", from: "comment", to: "triage", type: "text" },
+    { id: "triage>answer:text", from: "triage", to: "answer", type: "text" },
+    { id: "triage>label:text", from: "triage", to: "label", type: "text" },
+  ],
+  strokes: [],
+};
+
+function triageRun(
+  workflowId: string,
+  number: number,
+  item: WorkflowGitHubItem,
+  startedAt: string,
+  open: boolean,
+): WorkflowRunDetail {
+  const id = `story-github-run-${number}`;
+  const start = Date.parse(startedAt);
+  const at = (seconds: number) => new Date(start + seconds * 1000).toISOString();
+  const step = (nodeId: string, times: { startedAt: string; endedAt: string }, output: string) =>
+    storyStep(GITHUB_TRIAGE, workflowId, id, `${id}:${nodeId}`, nodeId, times, { output });
+  const steps = [step("comment", { startedAt: at(0), endedAt: at(0) }, STEP_ANSWER.trigger ?? "")];
+  if (open) {
+    steps.push({ ...step("triage", { startedAt: at(1), endedAt: at(1) }, ""), status: "running", endedAt: null });
+  } else {
+    steps.push(
+      step("triage", { startedAt: at(1), endedAt: at(40) }, AGENT_RESULT),
+      step("answer", { startedAt: at(40), endedAt: at(42) }, `Commented on #${item.number}.`),
+      step("label", { startedAt: at(40), endedAt: at(43) }, `Added the label bug to #${item.number}.`),
+    );
+  }
+  return {
+    run: {
+      id,
+      workflowId,
+      number,
+      triggerNodeId: "comment",
+      source: "github",
+      status: open ? "running" : "done",
+      error: null,
+      startedAt,
+      endedAt: open ? null : at(43),
+    },
+    steps,
+  };
+}
+
+export function githubTriage(): StoryWorkflow {
+  const id = "github-triage";
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const item = (number: number, title: string): WorkflowGitHubItem => ({
+    repository: TRIAGE_REPOSITORY,
+    number,
+    pullRequest: false,
+    title,
+  });
+  const started = [
+    { item: item(42, "Crash when the export folder is missing"), minutes: 1, open: true },
+    { item: item(41, "Settings window opens off screen"), minutes: 2, open: true },
+    { item: item(38, "Export fails when the folder name has a space"), minutes: 90, open: false },
+  ].map((entry, index) => ({
+    item: entry.item,
+    detail: triageRun(id, 3 - index, entry.item, ago(entry.minutes), entry.open),
+  }));
+  const waiting = started[0]?.item ?? null;
+  return {
+    id,
+    title: "Issue help",
+    graph: GITHUB_TRIAGE,
+    runs: { runs: started.map((entry) => entry.detail), soloSteps: [], nextBefore: null },
+    github: {
+      deliveries: [
+        {
+          id: "story-delivery-4",
+          nodeId: "comment",
+          event: "comment",
+          item: waiting,
+          receivedAt: ago(0.5),
+          outcome: "waiting",
+          reason: null,
+          runId: null,
+        },
+        ...started.map(
+          ({ item, detail }): WorkflowGitHubDelivery => ({
+            id: `story-delivery-${detail.run.number}`,
+            nodeId: "comment",
+            event: "comment",
+            item,
+            receivedAt: detail.run.startedAt,
+            outcome: "started",
+            reason: null,
+            runId: detail.run.id,
+          }),
+        ),
+      ],
+      runs: started.map(({ item, detail }) => ({ runId: detail.run.id, item })),
+    },
+  };
+}
+
+export const STORY_GITHUB: WorkflowGitHubCanvas = {
+  catalog: () => ({
+    connected: true,
+    repositories: [
+      { fullName: TRIAGE_REPOSITORY, private: false, canWrite: true, events: true },
+      { fullName: "openbot-preview/docs", private: true, canWrite: false, events: true },
+      {
+        fullName: "openbot-preview/desktop-release-pipeline-and-installers",
+        private: true,
+        canWrite: true,
+        events: true,
+      },
+      { fullName: "openbot-preview-labs/team-api-gateway", private: true, canWrite: true, events: false },
+    ],
+  }),
+  history: () => EMPTY_GITHUB_HISTORY,
+  run: () => undefined,
+  options: () => ({
+    labels: [
+      { name: "bug", color: "d73a4a" },
+      { name: "enhancement", color: "a2eeef" },
+      { name: "needs triage", color: "fbca04" },
+    ],
+    people: ["octocat", "hubot"],
+  }),
+  connection: () => ({
+    status: {
+      available: true,
+      state: "connected",
+      login: "octocat",
+      avatarUrl: null,
+      userCode: null,
+      verificationUri: null,
+      error: null,
+    },
+    busy: false,
+    repositories: null,
+    repositoriesError: null,
+    onConnect: () => undefined,
+    onCancel: () => undefined,
+    onOpenVerification: () => undefined,
+    onOpenInstall: () => undefined,
+  }),
+  openGitHub: () => undefined,
+  opening: () => false,
+  openItem: () => undefined,
+  runLastEvent: () => undefined,
+};

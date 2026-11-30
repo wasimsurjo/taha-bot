@@ -1,18 +1,6 @@
-import type { BillingPlanId } from "@openbot/contracts/billing";
-import { OPENBOT_LINKS } from "../lib/landing-links";
-
-// HTML and plain-text bodies for account email. Mail clients render HTML very differently, so the
-// markup keeps to what all of them share:
-// - Tables and inline styles only. Gmail and Outlook drop or limit `<style>`, so that block holds
-//   optional improvements (dark mode, narrow screens) and a client without it still gets the
-//   light layout.
-// - Outlook for Windows renders with Word: it ignores `max-width` and `border-radius` and padding
-//   on links, so `<!--[if mso]>` blocks give it a fixed-width frame and a VML button.
-// - Images are often blocked until the reader allows them, so the logo has styled alt text and no
-//   content is an image.
-// - Clients that force a dark theme (Outlook.com, Gmail apps) rewrite colours on their own; the
-//   `[data-ogsc]` rules answer Outlook.com, and the light palette inverts cleanly elsewhere.
-// Every message also carries the plain-text body, for clients and readers that do not show HTML.
+import type { BillingCurrency, BillingPlanId } from "@openbot/contracts/billing";
+import { LICENSE_DEVICES_PER_USER, type LicensePlan, type LicenseTier } from "@openbot/contracts/license";
+import { OPENBOT_DOWNLOAD_PAGE_LINKS, OPENBOT_LINKS } from "../lib/landing-links";
 
 export interface RenderedEmail {
   subject: string;
@@ -33,6 +21,12 @@ export interface TeamInviteEmailInput {
   role: "admin" | "member";
 }
 
+export interface OwnerTransferEmailInput {
+  fromEmail: string;
+  serverName: string;
+  appUrl: string;
+}
+
 export interface ContactMessageEmailInput {
   name: string | null;
   email: string;
@@ -46,9 +40,40 @@ export interface WelcomeEmailInput {
   serverName: string;
 }
 
+interface LicenseWelcomeEmailInput {
+  plan: LicensePlan;
+  users: number;
+  currency: BillingCurrency;
+  amount: number | null;
+  nextPaymentAt: number | null;
+}
+
+interface LicensePaymentFailedEmailInput {
+  plan: LicensePlan;
+  users: number;
+  currency: BillingCurrency;
+  amount: number;
+  nextAttemptAt: number | null;
+  invoiceUrl: string | null;
+}
+
+interface LicenseEndedEmailInput {
+  plan: LicensePlan;
+  users: number;
+  reason: "unpaid" | "canceled";
+}
+
+export type LicenseEmailInput =
+  | ({ kind: "welcome" } & LicenseWelcomeEmailInput)
+  | ({ kind: "payment_failed" } & LicensePaymentFailedEmailInput)
+  | ({ kind: "ended" } & LicenseEndedEmailInput);
+
 const SITE_URL = "https://openbot.run";
 const WEB_APP_URL = `${SITE_URL}/app`;
+const DOWNLOAD_URL = `${SITE_URL}${OPENBOT_DOWNLOAD_PAGE_LINKS.hub}`;
+const PRICING_URL = `${SITE_URL}/pricing`;
 const PLAN_NAMES: Record<BillingPlanId, string> = { starter: "Starter", standard: "Standard", pro: "Pro" };
+const LICENSE_TIER_NAMES: Record<LicenseTier, string> = { starter: "Starter", team: "Team" };
 const LOGO_URL = `${SITE_URL}/icon-192x192.png`;
 const FOOTER_LINKS = [
   { label: "openbot.run", href: SITE_URL },
@@ -57,7 +82,6 @@ const FOOTER_LINKS = [
 ] as const;
 const FONT_STACK = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', Roboto, Helvetica, Arial, sans-serif";
 const MONO_STACK = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace";
-// Filler after the preheader, so a client's inbox preview does not continue into the body text.
 const PREHEADER_FILLER = "&#8199;&#65279;&#847; ".repeat(60);
 
 const COLOR = {
@@ -141,8 +165,47 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
   };
 }
 
-// A message from the contact form on the site, to the team's own mailbox. The visitor wrote every
-// field, so the HTML escapes each one, and a reply goes to the visitor through `Reply-To`.
+export function renderOwnerTransferEmail(input: OwnerTransferEmailInput): RenderedEmail {
+  const serverName = input.serverName.trim();
+  const subject = `Take ownership of ${serverName} on OpenBot`;
+  const preheader = `${input.fromEmail} wants to make you the owner of ${serverName}.`;
+  const footer = "If you did not expect this email, you can ignore it. Nothing changes until you accept.";
+  return {
+    subject,
+    preheader,
+    text: textBody(
+      [
+        `${input.fromEmail} wants to make you the owner of ${serverName} on OpenBot.`,
+        "",
+        "Open OpenBot and sign in with this email address to accept or decline:",
+        input.appUrl,
+        "",
+        "When you accept, the server and its agents, routines and data become yours, and the previous owner loses access. Anyone who can still sign in to the computer that runs the server can use your OpenBot account, so change its passwords and SSH keys. The request expires after 7 days.",
+      ],
+      footer,
+    ),
+    html: renderLayout({
+      title: subject,
+      preheader,
+      body: [
+        heading(`Take ownership of ${escapeHtml(serverName)}`),
+        paragraph(
+          `<strong style="color:${COLOR.text};font-weight:600;">${escapeHtml(input.fromEmail)}</strong> wants to make you the owner of a server on OpenBot.`,
+        ),
+        paragraph(
+          "When you accept, the server and its agents, routines and data become yours, and the previous owner loses access. Anyone who can still sign in to the computer that runs the server can use your OpenBot account, so change its passwords and SSH keys.",
+        ),
+        button("Open OpenBot", input.appUrl),
+        paragraph("Sign in with this email address to accept or decline. The request expires after 7 days.", {
+          muted: true,
+        }),
+        linkFallback(input.appUrl),
+      ].join(""),
+      footer,
+    }),
+  };
+}
+
 export function renderContactMessageEmail(input: ContactMessageEmailInput): RenderedEmail {
   const sender = input.name ? `${input.name} <${input.email}>` : input.email;
   const fullSubject = `${input.topic} from ${input.name ?? input.email}`;
@@ -176,8 +239,6 @@ export function renderContactMessageEmail(input: ContactMessageEmailInput): Rend
   };
 }
 
-// Sent once to an account, when its first plan starts. Kamil signs it, and a reply goes to the
-// sending mailbox.
 export function renderWelcomeEmail(input: WelcomeEmailInput): RenderedEmail {
   const serverName = input.serverName.trim();
   const planName = PLAN_NAMES[input.plan];
@@ -186,7 +247,7 @@ export function renderWelcomeEmail(input: WelcomeEmailInput): RenderedEmail {
   const reachOut =
     "I just wanted to personally say hello and let you know that if you run into any issues or have any feedback or suggestions - feel free to reach out to me directly by replying to this email.";
   const feedback =
-    "Every piece of feedback is incredibly valuable to us, especially as we’re still at an early stage and continuously improving the product.";
+    "Every piece of feedback is incredibly valuable to us. We ship updates almost every day, and your feedback shapes what comes next.";
   const footer = "You receive this email because you started an OpenBot subscription.";
   return {
     subject,
@@ -229,6 +290,199 @@ export function renderWelcomeEmail(input: WelcomeEmailInput): RenderedEmail {
       footer,
     }),
   };
+}
+
+export function renderLicenseEmail(input: LicenseEmailInput): RenderedEmail {
+  switch (input.kind) {
+    case "welcome":
+      return renderLicenseWelcome(input);
+    case "payment_failed":
+      return renderLicensePaymentFailed(input);
+    case "ended":
+      return renderLicenseEnded(input);
+  }
+}
+
+function renderLicenseWelcome(input: LicenseWelcomeEmailInput): RenderedEmail {
+  const tierName = LICENSE_TIER_NAMES[input.plan.tier];
+  const seats = `${input.users} seat${input.users === 1 ? "" : "s"}`;
+  const subject = `Your OpenBot ${tierName} license is active`;
+  const preheader = `Thank you for buying OpenBot. Your license covers ${seats}.`;
+  const active = "Your license is active. You can use OpenBot for work now.";
+  const team =
+    input.plan.tier === "team"
+      ? "Invite your teammates from your server’s Members settings. The license counts each person once."
+      : "Your license covers you. Change to the Team license when you invite teammates.";
+  const devices = `Each user can use OpenBot on up to ${LICENSE_DEVICES_PER_USER} devices.`;
+  const reply = "If something does not work, or you have an idea, reply to this email. I read every reply.";
+  const footer = "You receive this email because you bought an OpenBot license.";
+  const rows = licenseRows(input.plan, input.users);
+  if (input.amount !== null)
+    rows.push(["Price", `${formatAmount(input.amount, input.currency)} / ${input.plan.interval}`]);
+  if (input.nextPaymentAt !== null) rows.push(["Next payment", formatDate(input.nextPaymentAt)]);
+  return {
+    subject,
+    preheader,
+    text: textBody(
+      [
+        "Hi,",
+        "",
+        "Thank you for buying OpenBot.",
+        active,
+        "",
+        ...rows.map(([label, value]) => `${label}: ${value}`),
+        "",
+        team,
+        devices,
+        `Download OpenBot: ${DOWNLOAD_URL}`,
+        "",
+        reply,
+        ...SIGNATURE_TEXT,
+      ],
+      footer,
+    ),
+    html: renderLayout({
+      title: subject,
+      preheader,
+      body: [
+        heading("Thank you for buying OpenBot", { gap: 16 }),
+        paragraph("Hi,", { gap: 16 }),
+        paragraph(active, { gap: 16 }),
+        detailRows(rows),
+        paragraph(`${escapeHtml(team)} ${devices}`, { gap: 16 }),
+        button("Download OpenBot", DOWNLOAD_URL),
+        paragraph(reply, { gap: 24 }),
+        SIGNATURE_HTML,
+      ].join(""),
+      footer,
+    }),
+  };
+}
+
+function renderLicensePaymentFailed(input: LicensePaymentFailedEmailInput): RenderedEmail {
+  const tierName = LICENSE_TIER_NAMES[input.plan.tier];
+  const subject = `Payment failed for your OpenBot ${tierName} license`;
+  const preheader = "Pay the invoice to keep your license active.";
+  const failed = "The payment for your OpenBot license did not go through.";
+  const retry =
+    input.nextAttemptAt === null
+      ? "This was the last try. If the invoice stays unpaid, your license ends."
+      : `Your license stays active while we try again on ${formatDate(input.nextAttemptAt)}. If no payment goes through, your license ends.`;
+  const action = input.invoiceUrl
+    ? "Pay the invoice now. You can use a different card."
+    : "Open Billing in the OpenBot settings to pay the invoice.";
+  const buttonLabel = input.invoiceUrl ? "Pay the invoice" : "Open OpenBot";
+  const url = input.invoiceUrl ?? WEB_APP_URL;
+  const reply = "If you have a question, reply to this email.";
+  const footer = "You receive this email because you have an OpenBot license.";
+  const rows = licenseRows(input.plan, input.users);
+  rows.push(["Amount due", formatAmount(input.amount, input.currency)]);
+  if (input.nextAttemptAt !== null) rows.push(["Next try", formatDate(input.nextAttemptAt)]);
+  return {
+    subject,
+    preheader,
+    text: textBody(
+      [
+        "Hi,",
+        "",
+        failed,
+        "",
+        ...rows.map(([label, value]) => `${label}: ${value}`),
+        "",
+        retry,
+        action,
+        `${buttonLabel}: ${url}`,
+        "",
+        reply,
+        ...SIGNATURE_TEXT,
+      ],
+      footer,
+    ),
+    html: renderLayout({
+      title: subject,
+      preheader,
+      body: [
+        heading("We could not take your payment", { gap: 16 }),
+        paragraph("Hi,", { gap: 16 }),
+        paragraph(failed, { gap: 16 }),
+        detailRows(rows),
+        paragraph(`${escapeHtml(retry)} ${escapeHtml(action)}`, { gap: 16 }),
+        button(buttonLabel, url),
+        paragraph(reply, { gap: 24 }),
+        SIGNATURE_HTML,
+      ].join(""),
+      footer,
+    }),
+  };
+}
+
+function renderLicenseEnded(input: LicenseEndedEmailInput): RenderedEmail {
+  const tierName = LICENSE_TIER_NAMES[input.plan.tier];
+  const subject = `Your OpenBot ${tierName} license has ended`;
+  const ended =
+    input.reason === "unpaid"
+      ? "We could not take the payment for your OpenBot license, so it has ended."
+      : "Your OpenBot license was canceled, and it has ended.";
+  const preheader = ended;
+  const data = "Your workspaces, chats, and files stay on your computer.";
+  const again = "To use OpenBot for work again, buy a new license at any time.";
+  const reply = "If this is a mistake, or you have a question, reply to this email.";
+  const footer = "You receive this email because you had an OpenBot license.";
+  const rows = licenseRows(input.plan, input.users);
+  return {
+    subject,
+    preheader,
+    text: textBody(
+      [
+        "Hi,",
+        "",
+        ended,
+        "",
+        ...rows.map(([label, value]) => `${label}: ${value}`),
+        "",
+        data,
+        again,
+        `See prices: ${PRICING_URL}`,
+        "",
+        reply,
+        ...SIGNATURE_TEXT,
+      ],
+      footer,
+    ),
+    html: renderLayout({
+      title: subject,
+      preheader,
+      body: [
+        heading("Your license has ended", { gap: 16 }),
+        paragraph("Hi,", { gap: 16 }),
+        paragraph(escapeHtml(ended), { gap: 16 }),
+        detailRows(rows),
+        paragraph(`${escapeHtml(data)} ${escapeHtml(again)}`, { gap: 16 }),
+        button("See prices", PRICING_URL),
+        paragraph(reply, { gap: 24 }),
+        SIGNATURE_HTML,
+      ].join(""),
+      footer,
+    }),
+  };
+}
+
+const SIGNATURE_TEXT = ["", "Best,", "Kamil"];
+const SIGNATURE_HTML = paragraph("Best,<br>Kamil", { last: true });
+
+function licenseRows(plan: LicensePlan, users: number): [label: string, value: string][] {
+  return [
+    ["License", `${LICENSE_TIER_NAMES[plan.tier]} license${plan.bundle ? " (bundle)" : ""}`],
+    ["Seats", String(users)],
+  ];
+}
+
+function formatAmount(amount: number, currency: BillingCurrency): string {
+  return new Intl.NumberFormat("en", { style: "currency", currency: currency.toUpperCase() }).format(amount / 100);
+}
+
+function formatDate(time: number): string {
+  return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" }).format(time);
 }
 
 function textBody(lines: string[], footer: string): string {

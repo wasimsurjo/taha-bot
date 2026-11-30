@@ -1,36 +1,49 @@
+import type { NearOwnerAction } from "@openbot/contracts/ipc";
 import type { WebMessagingInstallPlatform } from "@openbot/contracts/web-messaging-install";
 import type { AppTranslate } from "@openbot/i18n";
+import { DOWNLOAD_PLATFORMS, type DownloadPlatform } from "../../lib/download-platforms";
+import type { NearSignFailure } from "../../lib/near-sign-actions";
 import type { FailureKind } from "./MessagingConnectPage";
-
-/*
- * The text of the pages that do one task, built from `sitePage.*` catalog keys. A route loader runs
- * these builders with `loadPageText`, and the components get plain strings as props. This module has
- * only a type import of the catalogs, so the components do not pull them into the browser bundle.
- */
 
 const PROVIDER_NAMES: Record<WebMessagingInstallPlatform, string> = { slack: "Slack", discord: "Discord" };
 
+const JOIN_LINK_MARKERS = { browser: "", download: "" } as const;
+
+export type JoinLink = keyof typeof JOIN_LINK_MARKERS;
+
+const JOIN_LINK_SPLIT = new RegExp(`([${Object.values(JOIN_LINK_MARKERS).join("")}])`, "u");
+
+export interface JoinTextPart {
+  text: string;
+  link?: JoinLink;
+}
+
+function joinTextParts(sentence: string, links: Record<JoinLink, string>): JoinTextPart[] {
+  return sentence
+    .split(JOIN_LINK_SPLIT)
+    .filter((part) => part !== "")
+    .map((part) => {
+      if (part === JOIN_LINK_MARKERS.browser) return { text: links.browser, link: "browser" };
+      if (part === JOIN_LINK_MARKERS.download) return { text: links.download, link: "download" };
+      return { text: part };
+    });
+}
+
 export function joinPageText(t: AppTranslate) {
   const open = t("sitePage.join.open");
-  const browser = t("sitePage.join.browser");
-  const download = t("sitePage.join.download");
+  const links = { browser: t("sitePage.join.browserLink"), download: t("sitePage.join.downloadLink") };
   return {
     eyebrow: t("sitePage.join.eyebrow"),
     title: t("sitePage.join.title"),
-    /** The page description and the link preview text. */
     description: t("sitePage.join.description"),
     intro: t("sitePage.join.intro"),
     invalid: t("sitePage.join.invalid"),
     open,
-    browser,
-    download,
-    notOpened: t("sitePage.join.notOpened", { download, browser }),
+    noApp: joinTextParts(t("sitePage.join.noApp", JOIN_LINK_MARKERS), links),
+    noAppMobile: joinTextParts(t("sitePage.join.noAppMobile", { browser: JOIN_LINK_MARKERS.browser }), links),
     mobile: t("sitePage.join.mobile", { open }),
-    // The link carries no expiry, use limit or email, and the page does not send the token anywhere to
-    // ask. So these notes give the rules, and the app shows the details before the visitor joins.
-    singleUse: t("sitePage.join.singleUse"),
     email: t("sitePage.join.email"),
-    share: t("sitePage.join.share"),
+    openAppFallback: openAppFallbackText(t, t("sitePage.join.notOpened", { open })),
   };
 }
 
@@ -71,9 +84,15 @@ export function messagingConnectText(t: AppTranslate, platform: WebMessagingInst
 
 export type MessagingConnectText = ReturnType<typeof messagingConnectText>;
 
-/** The "Nothing opened?" dialog. `body` says what to do on this page. */
 function openAppFallbackText(t: AppTranslate, body: string) {
-  return { title: t("sitePage.openApp.title"), body, dismiss: t("sitePage.openApp.dismiss") };
+  const downloadFor = (id: DownloadPlatform) =>
+    t("sitePage.marketplace.downloadFor", { platform: DOWNLOAD_PLATFORMS[id].label });
+  const download: Record<DownloadPlatform, string> = {
+    macos: downloadFor("macos"),
+    windows: downloadFor("windows"),
+    linux: downloadFor("linux"),
+  };
+  return { title: t("sitePage.openApp.title"), body, dismiss: t("sitePage.openApp.dismiss"), download };
 }
 
 export type OpenAppFallbackText = ReturnType<typeof openAppFallbackText>;
@@ -88,7 +107,47 @@ export function billingReturnText(t: AppTranslate) {
   };
 }
 
-/** A private-use character that marks where the contact link goes in `writeTo`. */
+export function nearSignText(t: AppTranslate) {
+  return {
+    pageTitle: t("sitePage.nearSign.pageTitle"),
+    eyebrow: t("sitePage.nearSign.eyebrow"),
+    loading: t("sitePage.nearSign.loading"),
+    invalidTitle: t("sitePage.nearSign.invalidTitle"),
+    invalidBody: t("sitePage.nearSign.invalidBody"),
+    actions: {
+      register: t("sitePage.nearSign.action.register"),
+      create: t("sitePage.nearSign.action.create"),
+      grant: t("sitePage.nearSign.action.grant"),
+      budget: t("sitePage.nearSign.action.budget"),
+      freeze: t("sitePage.nearSign.action.freeze"),
+      unfreeze: t("sitePage.nearSign.action.unfreeze"),
+      "auto-pay": t("sitePage.nearSign.action.autoPay"),
+      "manual-pay": t("sitePage.nearSign.action.manualPay"),
+      "approve-payment": t("sitePage.nearSign.action.approvePayment"),
+      "check-backup": t("sitePage.nearSign.action.checkBackup"),
+    } satisfies Record<NearOwnerAction, string>,
+    createPasskey: t("sitePage.nearSign.createPasskey"),
+    usePasskey: t("sitePage.nearSign.usePasskey"),
+    tryAgain: t("sitePage.nearSign.tryAgain"),
+    workingPasskey: t("sitePage.nearSign.workingPasskey"),
+    registerDoneTitle: t("sitePage.nearSign.registerDoneTitle"),
+    doneTitle: t("sitePage.nearSign.doneTitle"),
+    doneBody: t("sitePage.nearSign.doneBody"),
+    openAgain: t("sitePage.nearSign.openAgain"),
+    passkeyName: t("sitePage.nearSign.passkeyName"),
+    failure: {
+      cancelled: t("sitePage.nearSign.failure.cancelled"),
+      noPasskey: t("sitePage.nearSign.failure.noPasskey"),
+      wrongSite: t("sitePage.nearSign.failure.wrongSite"),
+      keyType: t("sitePage.nearSign.failure.keyType"),
+      tooLarge: t("sitePage.nearSign.failure.tooLarge"),
+      failed: t("sitePage.nearSign.failure.failed"),
+    } satisfies Record<NearSignFailure, string>,
+  };
+}
+
+export type NearSignText = ReturnType<typeof nearSignText>;
+
 const EMAIL_MARKER = "";
 
 export function reportSiteText(t: AppTranslate) {
@@ -102,7 +161,6 @@ export function reportSiteText(t: AppTranslate) {
     hostnameLabel: t("sitePage.report.hostnameLabel"),
     hostnameMissing: t("sitePage.report.hostnameMissing"),
     reasonLabel: t("sitePage.report.reasonLabel"),
-    /** The labels of the reasons that `/v1/sites/reports` accepts, by reason ID. */
     reasons: {
       phishing: t("sitePage.report.reason.phishing"),
       malware: t("sitePage.report.reason.malware"),
@@ -117,7 +175,6 @@ export function reportSiteText(t: AppTranslate) {
     sending: t("sitePage.report.sending"),
     tooMany: t("sitePage.report.tooMany"),
     sendFailed: t("sitePage.report.sendFailed"),
-    /** The sentence around the contact link: the text before the link and the text after it. */
     writeTo: { before: writeToBefore, after: writeToAfter },
     sentTitle: t("sitePage.report.sentTitle"),
     sentBody: t("sitePage.report.sentBody"),
@@ -138,7 +195,6 @@ function pageErrorText(t: AppTranslate) {
 
 export type PageErrorText = ReturnType<typeof pageErrorText>;
 
-/** The text that the root route owns: the load error page. */
 export function rootPageText(t: AppTranslate) {
   return { error: pageErrorText(t) };
 }

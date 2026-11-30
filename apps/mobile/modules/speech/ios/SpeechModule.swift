@@ -1,6 +1,7 @@
 import AVFoundation
 import ExpoModulesCore
 import SherpaOnnxC
+import Speech
 import UIKit
 
 /// The files of the Supertonic 3 export, as `@openbot/contracts/speech-models` downloads them.
@@ -90,34 +91,73 @@ private let parakeetFiles = (
   tokens: "tokens.txt"
 )
 
-/// Parakeet TDT 0.6B v3 in sherpa-onnx: the speech recognizer of desktop. It finds the spoken
-/// language itself. Only the recognition queue uses it.
-private final class ParakeetRecognizer {
+/// The files of the Qwen3-ASR 0.6B export, as `@openbot/contracts/speech-models` downloads them. The
+/// tokenizer files are in the model directory itself.
+private let qwen3AsrFiles = (
+  convFrontend: "conv_frontend.onnx",
+  encoder: "encoder.int8.onnx",
+  decoder: "decoder.int8.onnx"
+)
+
+/// A speech model of the phone in sherpa-onnx. Parakeet TDT 0.6B v3 is the speech recognizer of
+/// desktop; Qwen3-ASR 0.6B also hears Chinese mixed with English. Both find the spoken language
+/// themselves. Only the recognition queue uses it.
+private final class OfflineSpeechRecognizer {
+  enum Model {
+    case parakeet
+    case qwen3Asr
+  }
+
   let directory: String
+  let model: Model
   let recognizer: OpaquePointer
 
-  init(directory: String, threads: Int) throws {
+  init(directory: String, model: Model, threads: Int) throws {
     let file = { (name: String) in strdup((directory as NSString).appendingPathComponent(name)) }
-    let strings = [
-      file(parakeetFiles.encoder), file(parakeetFiles.decoder), file(parakeetFiles.joiner), file(parakeetFiles.tokens),
-      strdup("cpu"), strdup("nemo_transducer"), strdup("greedy_search"),
-    ]
-    defer { strings.forEach { free($0) } }
     var config = SherpaOnnxOfflineRecognizerConfig()
     config.feat_config.sample_rate = Int32(captureSampleRate)
     config.feat_config.feature_dim = 80
-    config.model_config.transducer.encoder = UnsafePointer(strings[0])
-    config.model_config.transducer.decoder = UnsafePointer(strings[1])
-    config.model_config.transducer.joiner = UnsafePointer(strings[2])
-    config.model_config.tokens = UnsafePointer(strings[3])
-    config.model_config.provider = UnsafePointer(strings[4])
-    config.model_config.model_type = UnsafePointer(strings[5])
     config.model_config.num_threads = Int32(threads)
     config.model_config.debug = 0
-    config.decoding_method = UnsafePointer(strings[6])
-    config.max_active_paths = 4
+    let strings: [UnsafeMutablePointer<CChar>?]
+    switch model {
+    case .parakeet:
+      strings = [
+        file(parakeetFiles.encoder), file(parakeetFiles.decoder), file(parakeetFiles.joiner), file(parakeetFiles.tokens),
+        strdup("cpu"), strdup("nemo_transducer"), strdup("greedy_search"),
+      ]
+      config.model_config.transducer.encoder = UnsafePointer(strings[0])
+      config.model_config.transducer.decoder = UnsafePointer(strings[1])
+      config.model_config.transducer.joiner = UnsafePointer(strings[2])
+      config.model_config.tokens = UnsafePointer(strings[3])
+      config.model_config.provider = UnsafePointer(strings[4])
+      config.model_config.model_type = UnsafePointer(strings[5])
+      config.decoding_method = UnsafePointer(strings[6])
+      config.max_active_paths = 4
+    case .qwen3Asr:
+      strings = [
+        file(qwen3AsrFiles.convFrontend), file(qwen3AsrFiles.encoder), file(qwen3AsrFiles.decoder), strdup(directory),
+        strdup("cpu"), strdup(""), strdup("greedy_search"),
+      ]
+      config.model_config.qwen3_asr.conv_frontend = UnsafePointer(strings[0])
+      config.model_config.qwen3_asr.encoder = UnsafePointer(strings[1])
+      config.model_config.qwen3_asr.decoder = UnsafePointer(strings[2])
+      config.model_config.qwen3_asr.tokenizer = UnsafePointer(strings[3])
+      // The export holds 512 positions: a segment of 25 s takes about 330 of them, and its words fit
+      // in the rest.
+      config.model_config.qwen3_asr.max_total_len = 512
+      config.model_config.qwen3_asr.max_new_tokens = 256
+      config.model_config.qwen3_asr.temperature = 1e-6
+      config.model_config.qwen3_asr.top_p = 0.8
+      config.model_config.qwen3_asr.seed = 42
+      config.model_config.qwen3_asr.hotwords = UnsafePointer(strings[5])
+      config.model_config.provider = UnsafePointer(strings[4])
+      config.decoding_method = UnsafePointer(strings[6])
+    }
+    defer { strings.forEach { free($0) } }
     guard let recognizer = SherpaOnnxCreateOfflineRecognizer(&config) else { throw SpeechError.modelLoadFailed }
     self.directory = directory
+    self.model = model
     self.recognizer = recognizer
   }
 
@@ -176,13 +216,15 @@ private let leadingSilenceSamples = 4_800
 private let interimFrames = 10
 
 /// The microphone, converted to 16 kHz mono. In `transcribe` mode it cuts the speech into segments
-/// at the user's pauses and recognizes each one with Parakeet; in `stream` mode it sends the audio.
+/// at the user's pauses and recognizes each one with the loaded recognizer; in `stream` mode it sends the audio.
 private final class SpeechCapture {
   let queue = DispatchQueue(label: "run.openbot.speech.capture", qos: .userInitiated)
-  /// Its own engine: the playback engine changes its configuration when a reply starts.
-  let engine = AVAudioEngine()
+  /// Its own engine: the playback engine changes its configuration when a reply starts. Each capture
+  /// makes a new one. An engine keeps the microphone format of the route it first saw, and a reply
+  /// or a new route between two captures changes that format: the old engine then cannot start.
+  /// Only `queue` reads and writes it.
+  private(set) var engine = AVAudioEngine()
   private let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: captureSampleRate, channels: 1, interleaved: false)!
-  private var converter: AVAudioConverter?
   private var meter = LoudnessMeter()
   private var pending: [Float] = []
   private var segment: [Float] = []
@@ -196,38 +238,128 @@ private final class SpeechCapture {
   private(set) var mode: String?
 
   private let recognition: DispatchQueue
-  private let recognizer: () -> ParakeetRecognizer?
+  private let recognizer: () -> OfflineSpeechRecognizer?
   private let send: (String, [String: Any]) -> Void
 
-  init(recognition: DispatchQueue, recognizer: @escaping () -> ParakeetRecognizer?, send: @escaping (String, [String: Any]) -> Void) {
+  init(recognition: DispatchQueue, recognizer: @escaping () -> OfflineSpeechRecognizer?, send: @escaping (String, [String: Any]) -> Void) {
     self.recognition = recognition
     self.recognizer = recognizer
     self.send = send
   }
 
-  /// Runs on `queue`.
-  func start(mode: String) throws {
-    stopEngine()
+  private var accepting = false
+  private(set) var keepsEngine = false
+  private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
+  private var speechTask: SFSpeechRecognitionTask?
+  private var speechRecognizer: SFSpeechRecognizer?
+  private var speechHeard = false
+  private var speechFellBack = false
+  private var speechTaskId = 0
+
+  func start(mode: String, locale: String?) throws {
     session += 1
     self.mode = mode
     reset()
     meter = LoudnessMeter()
+    if mode == "speech" { try startSpeech(locale: locale) }
+    if !(keepsEngine && engine.isRunning) {
+      stopEngine()
+      try openEngine()
+    }
+    accepting = true
+  }
+
+  func keep(_ active: Bool) {
+    keepsEngine = active
+    if active {
+      revive()
+    } else if mode == nil {
+      stopEngine()
+    }
+  }
+
+  private func startSpeech(locale: String?) throws {
+    guard SFSpeechRecognizer.authorizationStatus() == .authorized else { throw CaptureError.permission }
+    let chosen = locale.flatMap { $0.isEmpty ? nil : SFSpeechRecognizer(locale: Locale(identifier: $0)) }
+    guard let recognizer = chosen ?? SFSpeechRecognizer(), recognizer.isAvailable else { throw CaptureError.noRecognizer }
+    speechRecognizer = recognizer
+    speechHeard = false
+    speechFellBack = false
+    runSpeech(onDevice: recognizer.supportsOnDeviceRecognition)
+  }
+
+  private func runSpeech(onDevice: Bool) {
+    guard let recognizer = speechRecognizer else { return }
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = true
+    request.taskHint = .dictation
+    request.requiresOnDeviceRecognition = onDevice
+    if #available(iOS 16.0, *) { request.addsPunctuation = true }
+    let own = session
+    speechTaskId += 1
+    let task = speechTaskId
+    speechRequest = request
+    speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+      guard let self else { return }
+      let text = result?.bestTranscription.formattedString
+      let final = result?.isFinal == true
+      self.queue.async {
+        guard own == self.session, task == self.speechTaskId, self.mode == "speech" else { return }
+        if let text {
+          if !text.isEmpty { self.speechHeard = true }
+          self.send("onCaptureText", ["text": text, "final": final])
+        }
+        guard final || error != nil else { return }
+        let code = error.flatMap(speechErrorCode)
+        if let code, onDevice, !self.speechHeard, !self.speechFellBack, self.accepting, speechRetriesOnServer(code) {
+          self.speechFellBack = true
+          self.speechTask?.cancel()
+          self.runSpeech(onDevice: false)
+          return
+        }
+        self.release()
+        self.end(error: code)
+      }
+    }
+  }
+
+  private func stopSpeech() {
+    speechTask?.cancel()
+    speechTask = nil
+    speechRequest = nil
+  }
+
+  func revive() {
+    guard keepsEngine, mode == nil, !engine.isRunning else { return }
+    stopEngine()
+    try? openEngine()
+  }
+
+  private func openEngine() throws {
     let audio = AVAudioSession.sharedInstance()
     guard audio.recordPermission == .granted else { throw CaptureError.permission }
     try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP])
     try audio.setActive(true)
+    allowHapticsWhileRecording()
+    engine = AVAudioEngine()
     let input = engine.inputNode
-    let format = input.outputFormat(forBus: 0)
-    guard format.sampleRate > 0, format.channelCount > 0, let converter = AVAudioConverter(from: format, to: target) else {
-      throw CaptureError.noMicrophone
-    }
-    self.converter = converter
-    let own = session
-    input.installTap(onBus: 0, bufferSize: 4_096, format: format) { [weak self] buffer, _ in
-      guard let self, let samples = self.convert(buffer) else { return }
-      self.queue.async {
-        guard own == self.session else { return }
-        self.receive(samples)
+    let hardware = input.inputFormat(forBus: 0)
+    guard hardware.sampleRate > 0, hardware.channelCount > 0 else { throw CaptureError.noMicrophone }
+    // A reply that plays, or a new route, changes the session between two captures, and the input
+    // node can still report the format of the route before. A tap with a format that differs from
+    // the hardware raises an Objective-C exception. So the tap takes the format of the node itself,
+    // and the converter follows the buffers it gets. A route that changes during the start can
+    // still make the tap raise; caught, the start fails and the app continues.
+    var converter: AVAudioConverter?
+    try EXUtilities.catchException { [self] in
+      input.installTap(onBus: 0, bufferSize: 4_096, format: nil) { [weak self] buffer, _ in
+        guard let self else { return }
+        if converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: self.target) }
+        guard let converter, let samples = self.convert(buffer, with: converter) else { return }
+        self.queue.async {
+          guard self.accepting else { return }
+          self.receive(samples)
+        }
       }
     }
     engine.prepare()
@@ -242,9 +374,15 @@ private final class SpeechCapture {
   /// Runs on `queue`. Recognizes the speech that is left, then sends the end after it.
   func finish() {
     guard mode != nil else { return }
-    stopEngine()
+    release()
     let own = session
-    if mode == "transcribe" {
+    if mode == "speech" {
+      guard let request = speechRequest else {
+        end(error: nil)
+        return
+      }
+      request.endAudio()
+    } else if mode == "transcribe" {
       if spoke { commit() }
       recognition.async { [weak self] in
         guard let self else { return }
@@ -261,7 +399,8 @@ private final class SpeechCapture {
 
   /// Runs on `queue`. No event follows.
   func cancel() {
-    stopEngine()
+    release()
+    stopSpeech()
     session += 1
     mode = nil
     reset()
@@ -270,11 +409,19 @@ private final class SpeechCapture {
   /// Runs on `queue`. The microphone stopped without a finish, such as for a phone call.
   func fail(_ code: String) {
     guard mode != nil else { return }
-    stopEngine()
+    release()
+    stopSpeech()
     end(error: code)
   }
 
+  private func release() {
+    accepting = false
+    if !keepsEngine { stopEngine() }
+  }
+
   private func end(error: String?) {
+    speechTask = nil
+    speechRequest = nil
     session += 1
     mode = nil
     reset()
@@ -293,12 +440,10 @@ private final class SpeechCapture {
   private func stopEngine() {
     if engine.isRunning { engine.stop() }
     engine.inputNode.removeTap(onBus: 0)
-    converter = nil
   }
 
   /// Runs on the tap's thread, one buffer after another, so the converter keeps its state.
-  private func convert(_ buffer: AVAudioPCMBuffer) -> [Float]? {
-    guard let converter else { return nil }
+  private func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) -> [Float]? {
     let capacity = AVAudioFrameCount(Double(buffer.frameLength) * captureSampleRate / buffer.format.sampleRate) + 1
     guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
     var consumed = false
@@ -329,6 +474,10 @@ private final class SpeechCapture {
     let loudness = meter.loudness(frame)
     let speaking = loudness >= speechLoudness
     send("onCaptureLevel", ["level": loudness * loudness, "speaking": speaking])
+    if mode == "speech" {
+      appendSpeech(frame)
+      return
+    }
     if mode == "stream" {
       sendAudio(frame)
       return
@@ -391,6 +540,18 @@ private final class SpeechCapture {
     }
   }
 
+  private func appendSpeech(_ frame: ArraySlice<Float>) {
+    guard let request = speechRequest,
+          let buffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(frame.count)),
+          let channel = buffer.floatChannelData?[0]
+    else { return }
+    frame.withUnsafeBufferPointer { source in
+      if let base = source.baseAddress { channel.update(from: base, count: frame.count) }
+    }
+    buffer.frameLength = AVAudioFrameCount(frame.count)
+    request.append(buffer)
+  }
+
   private func sendAudio(_ frame: ArraySlice<Float>) {
     var data = Data(capacity: frame.count * 2)
     for sample in frame {
@@ -401,15 +562,46 @@ private final class SpeechCapture {
   }
 }
 
+private func speechErrorCode(_ error: Error) -> String? {
+  let failure = error as NSError
+  switch failure.code {
+  case 301, 1110:
+    return nil
+  case 102, 201:
+    return "service-not-allowed"
+  case 203:
+    if let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError,
+       underlying.domain == "SiriSpeechErrorDomain", underlying.code == 1 {
+      return nil
+    }
+    return "audio-capture"
+  case 1100:
+    return "busy"
+  case 1101, 1107:
+    return "network"
+  case 1700:
+    return "not-allowed"
+  default:
+    return "audio-capture"
+  }
+}
+
+private func speechRetriesOnServer(_ code: String) -> Bool {
+  code == "audio-capture" || code == "service-not-allowed"
+}
+
 private enum CaptureError: Error {
   case permission
   case noMicrophone
+  case noRecognizer
 }
 
 /// The playback of reply parts, one after another, on one audio engine.
 private final class SpeechPlayer {
   private let engine = AVAudioEngine()
   private let node = AVAudioPlayerNode()
+  /// Changes the speed of the parts and keeps their pitch.
+  private let timePitch = AVAudioUnitTimePitch()
   private var format: AVAudioFormat?
   /// The parts that are scheduled, in order. The first one plays.
   private var scheduled: [String] = []
@@ -421,6 +613,12 @@ private final class SpeechPlayer {
     self.onStart = onStart
     self.onDone = onDone
     engine.attach(node)
+    engine.attach(timePitch)
+  }
+
+  /// Runs on `queue`. Applies at once, also to the part that plays now.
+  func setSpeed(_ speed: Float) {
+    timePitch.rate = speed
   }
 
   /// Runs on `queue`. A part of a stopped reply is dropped by its caller.
@@ -467,14 +665,75 @@ private final class SpeechPlayer {
       // A new sample rate, such as a reply of the other voice engine, needs a new connection.
       node.stop()
       engine.disconnectNodeOutput(node)
-      engine.connect(node, to: engine.mainMixerNode, format: format)
+      engine.disconnectNodeOutput(timePitch)
+      engine.connect(node, to: timePitch, format: format)
+      engine.connect(timePitch, to: engine.mainMixerNode, format: format)
       self.format = format
     }
     if !engine.isRunning {
       engine.prepare()
       try engine.start()
     }
-    if !node.isPlaying { node.play() }
+    // A session change, such as a capture that starts during a voice conversation, can stop the
+    // engine after the check above. The play then raises an Objective-C exception, which stops the
+    // app; caught, it fails only this part.
+    if !node.isPlaying { try EXUtilities.catchException { self.node.play() } }
+  }
+}
+
+private final class AudioHold {
+  let engine = AVAudioEngine()
+  private let node = AVAudioPlayerNode()
+  private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)
+  private var silence: AVAudioPCMBuffer?
+  private(set) var active = false
+  let queue = DispatchQueue(label: "run.openbot.speech.hold")
+
+  init() {
+    engine.attach(node)
+    if let format {
+      engine.connect(node, to: engine.mainMixerNode, format: format)
+      let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100)
+      if let buffer, let channel = buffer.floatChannelData?[0] {
+        buffer.frameLength = buffer.frameCapacity
+        channel.update(repeating: 0, count: Int(buffer.frameLength))
+      }
+      silence = buffer
+    }
+  }
+
+  func start() {
+    active = true
+    resume()
+  }
+
+  func resume() {
+    guard active, let silence else { return }
+    let session = AVAudioSession.sharedInstance()
+    if session.category != .playAndRecord {
+      try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP])
+    }
+    try? session.setActive(true)
+    if !engine.isRunning {
+      engine.prepare()
+      do {
+        try engine.start()
+      } catch {
+        return
+      }
+    }
+    if !node.isPlaying {
+      try? EXUtilities.catchException { [self] in
+        node.scheduleBuffer(silence, at: nil, options: .loops)
+        node.play()
+      }
+    }
+  }
+
+  func stop() {
+    active = false
+    node.stop()
+    if engine.isRunning { engine.stop() }
   }
 }
 
@@ -482,7 +741,7 @@ public class SpeechModule: Module {
   private let synthesis = DispatchQueue(label: "run.openbot.speech.synthesis", qos: .userInitiated)
   private var voice: SupertonicVoice?
   /// Only `recognitionQueue` reads and writes it.
-  private var recognizer: ParakeetRecognizer?
+  private var recognizer: OfflineSpeechRecognizer?
   private let recognitionQueue = DispatchQueue(label: "run.openbot.speech.recognition", qos: .userInitiated)
   private var observers: [NSObjectProtocol] = []
   private lazy var capture = SpeechCapture(
@@ -493,10 +752,28 @@ public class SpeechModule: Module {
   private let lock = NSLock()
   /// Each stop makes the parts that wait or play stale.
   private var generation = 0
+  private let hold = AudioHold()
   private lazy var player = SpeechPlayer(
     onStart: { [weak self] id in self?.sendEvent("onSpeechStart", ["id": id]) },
     onDone: { [weak self] id in self?.sendEvent("onSpeechDone", ["id": id]) }
   )
+
+  /// Loads a recognizer on the recognition queue. The same directory and model keep the loaded one.
+  private func loadRecognizer(_ directory: URL, model: OfflineSpeechRecognizer.Model, threads: Int, promise: Promise) {
+    recognitionQueue.async {
+      if self.recognizer?.directory == directory.path && self.recognizer?.model == model {
+        promise.resolve(nil)
+        return
+      }
+      self.recognizer = nil
+      do {
+        self.recognizer = try OfflineSpeechRecognizer(directory: directory.path, model: model, threads: threads)
+        promise.resolve(nil)
+      } catch {
+        promise.reject("ERR_SPEECH_MODEL", "The speech recognition model could not load.")
+      }
+    }
+  }
 
   private func currentGeneration() -> Int {
     lock.lock()
@@ -521,7 +798,7 @@ public class SpeechModule: Module {
 
     Events("onSpeechStart", "onSpeechDone", "onSpeechError", "onCaptureLevel", "onCaptureAudio", "onCaptureText", "onCaptureEnd")
 
-    OnCreate {
+    OnCreate { [self] in
       let center = NotificationCenter.default
       // A phone call or another app takes the microphone, or the route changes, such as headphones
       // that connect: the engine stops, and the session ends with what it heard.
@@ -529,14 +806,32 @@ public class SpeechModule: Module {
       let stopped = { (_: Notification) in
         capture.queue.async { capture.fail("interrupted") }
       }
+      let hold = self.hold
       observers = [
         center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { notification in
           let type = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
           if type == .began { stopped(notification) }
+          if type == .ended {
+            hold.queue.async { hold.resume() }
+            capture.queue.async { capture.revive() }
+          }
         },
-        // The notice can also come for the change that the start itself made; only a stopped engine ends it.
-        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: capture.engine, queue: nil) { _ in
-          capture.queue.async { if !capture.engine.isRunning { capture.fail("interrupted") } }
+        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: hold.engine, queue: nil) { _ in
+          hold.queue.async { hold.resume() }
+        },
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { _ in
+          hold.queue.async { hold.resume() }
+          capture.queue.async { capture.revive() }
+        },
+        // The notice can also come for the change that the start itself made; only a stopped engine
+        // ends it. Each capture has a new engine, so the notice names the engine of the capture.
+        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { notification in
+          let changed = notification.object as AnyObject?
+          capture.queue.async {
+            guard changed === capture.engine, !capture.engine.isRunning else { return }
+            capture.fail("interrupted")
+            capture.revive()
+          }
         },
         // About 1 GB that the next session can load again.
         center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
@@ -546,25 +841,29 @@ public class SpeechModule: Module {
             self.recognitionQueue.async { self.recognizer = nil }
           }
         },
+        center.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in
+          rememberKeyboardLanguage()
+        },
+        center.addObserver(forName: UITextInputMode.currentInputModeDidChangeNotification, object: nil, queue: .main) { _ in
+          rememberKeyboardLanguage()
+        },
       ]
     }
+
+    AsyncFunction("keyboardLanguage") { () -> String? in
+      rememberKeyboardLanguage() ?? UserDefaults.standard.string(forKey: keyboardLanguageKey)
+    }.runOnQueue(.main)
 
     /// Loads Parakeet from a downloaded model directory. A second call with the same directory keeps
     /// the loaded model.
     AsyncFunction("loadRecognizer") { (directory: URL, threads: Int, promise: Promise) in
-      self.recognitionQueue.async {
-        if self.recognizer?.directory == directory.path {
-          promise.resolve(nil)
-          return
-        }
-        self.recognizer = nil
-        do {
-          self.recognizer = try ParakeetRecognizer(directory: directory.path, threads: threads)
-          promise.resolve(nil)
-        } catch {
-          promise.reject("ERR_SPEECH_MODEL", "The speech recognition model could not load.")
-        }
-      }
+      self.loadRecognizer(directory, model: .parakeet, threads: threads, promise: promise)
+    }
+
+    /// Loads Qwen3-ASR from a downloaded model directory. A second call with the same directory keeps
+    /// the loaded model.
+    AsyncFunction("loadQwenRecognizer") { (directory: URL, threads: Int, promise: Promise) in
+      self.loadRecognizer(directory, model: .qwen3Asr, threads: threads, promise: promise)
     }
 
     /// Frees the recognizer, such as before its files are deleted.
@@ -575,12 +874,13 @@ public class SpeechModule: Module {
       }
     }
 
-    /// Opens the microphone: `transcribe` recognizes speech with Parakeet, `stream` sends the audio.
-    AsyncFunction("startCapture") { (mode: String, promise: Promise) in
+    /// Opens the microphone: `transcribe` recognizes speech with the loaded recognizer, `stream` sends the audio.
+    AsyncFunction("startCapture") { (mode: String, locale: String?, promise: Promise) in
       let capture = self.capture
+      let captureMode = mode == "stream" || mode == "speech" ? mode : "transcribe"
       capture.queue.async {
         do {
-          try capture.start(mode: mode == "stream" ? "stream" : "transcribe")
+          try capture.start(mode: captureMode, locale: locale)
           promise.resolve(nil)
         } catch CaptureError.permission {
           capture.cancel()
@@ -590,6 +890,40 @@ public class SpeechModule: Module {
           promise.reject("ERR_CAPTURE", "The microphone could not start.")
         }
       }
+    }
+
+    /// Lets haptics play while the microphone records. The phone recognizer opens its own session,
+    /// which iOS starts with haptics silenced, so JavaScript calls this when that recognizer listens.
+    Function("allowHapticsWhileRecording") {
+      allowHapticsWhileRecording()
+    }
+
+    /// GPT live voice: WebRTC sets the session to voice chat, which plays on the earpiece. This keeps
+    /// the voice chat mode, so echo cancellation stays on, and adds the loudspeaker as the output when
+    /// no headset is connected. WebRTC sets its own options again when it starts its audio, so
+    /// JavaScript calls this after that; a call when the options are already set changes nothing.
+    /// `false` changes nothing: WebRTC ends its session, and the next capture or reply sets its own.
+    Function("setCallAudio") { (active: Bool) in
+      guard active else { return }
+      let session = AVAudioSession.sharedInstance()
+      let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+      if session.category == .playAndRecord && session.mode == .voiceChat && session.categoryOptions.contains(options) {
+        return
+      }
+      try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+      allowHapticsWhileRecording()
+    }
+
+    Function("holdAudio") { (active: Bool) in
+      let hold = self.hold
+      hold.queue.async {
+        if active { hold.start() } else { hold.stop() }
+      }
+    }
+
+    Function("keepMicrophone") { (active: Bool) in
+      let capture = self.capture
+      capture.queue.async { capture.keep(active) }
     }
 
     /// Closes the microphone, sends the text of the speech that is left, then `onCaptureEnd`.
@@ -675,6 +1009,12 @@ public class SpeechModule: Module {
       self.enqueue(SpeechPart(id: id, samples: samples, sampleRate: Double(sampleRate)), generation: own)
     }
 
+    /// Plays every part at this speed, also the part that plays now. 1 is normal speed.
+    Function("setSpeed") { (speed: Double) in
+      let player = self.player
+      player.queue.async { player.setSpeed(Float(speed)) }
+    }
+
     /// Stops the part that plays and drops the parts that wait.
     Function("stop") {
       self.lock.lock()
@@ -690,11 +1030,53 @@ public class SpeechModule: Module {
       self.lock.unlock()
       let player = self.player
       player.queue.sync { player.stop() }
+      let hold = self.hold
+      hold.queue.sync { hold.stop() }
       self.synthesis.sync { self.voice = nil }
       self.observers.forEach { NotificationCenter.default.removeObserver($0) }
       let capture = self.capture
-      capture.queue.sync { capture.cancel() }
+      capture.queue.sync {
+        capture.keep(false)
+        capture.cancel()
+      }
       self.recognitionQueue.sync { self.recognizer = nil }
     }
   }
+}
+
+private let keyboardLanguageKey = "run.openbot.speech.keyboard-language"
+
+@discardableResult
+private func rememberKeyboardLanguage() -> String? {
+  guard let language = FirstResponder.current()?.textInputMode?.primaryLanguage,
+        language != "emoji", language != "dictation" else { return nil }
+  UserDefaults.standard.set(language, forKey: keyboardLanguageKey)
+  return language
+}
+
+private final class FirstResponder: NSObject {
+  private static weak var found: UIResponder?
+
+  static func current() -> UIResponder? {
+    found = nil
+    UIApplication.shared.sendAction(#selector(UIResponder.openBotCaptureFirstResponder), to: nil, from: nil, for: nil)
+    return found
+  }
+
+  fileprivate static func capture(_ responder: UIResponder) {
+    found = responder
+  }
+}
+
+extension UIResponder {
+  @objc fileprivate func openBotCaptureFirstResponder() {
+    FirstResponder.capture(self)
+  }
+}
+
+/// iOS silences haptics while an audio session records, so the detents of a hold on the mic and the
+/// tick of the lock would not play while the user speaks. A failure keeps the silence; nothing else
+/// depends on it.
+func allowHapticsWhileRecording() {
+  try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
 }

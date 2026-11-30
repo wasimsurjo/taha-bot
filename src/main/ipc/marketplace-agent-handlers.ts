@@ -1,5 +1,3 @@
-// The agent marketplace: browsing, submitting and installing a published agent.
-
 import { runCauseEffect } from "../../backend/effect-boundary";
 import type { AgentMarketplaceService } from "../agent-marketplace-service";
 import { parseInstallMarketplaceAgent, parseMarketplaceAgentQuery, parseSubmitMarketplaceAgent } from "./app-inputs";
@@ -19,6 +17,9 @@ export function marketplaceAgentIpcHandlers({
         runCauseEffect(marketplaceAgents.list(query)),
       ),
       get: payloadHandler(stringPayload("agentId"), (agentId) => runCauseEffect(marketplaceAgents.get(agentId))),
+      getListing: payloadHandler(stringPayload("agentId"), (agentId) =>
+        runCauseEffect(marketplaceAgents.getListing(agentId)),
+      ),
       listMine: handler(() => runCauseEffect(marketplaceAgents.listMine())),
       preview: payloadHandler(stringPayload("agentId"), (agentId) =>
         runCauseEffect(marketplaceAgents.preview(agentId)),

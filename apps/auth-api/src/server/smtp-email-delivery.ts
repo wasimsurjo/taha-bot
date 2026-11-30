@@ -4,13 +4,21 @@ import { isValidHostname as isSharedValidHostname } from "@openbot/contracts/val
 import { Effect, Fiber, Option, Result, Schema } from "effect";
 import {
   type ContactMessageEmailInput,
+  type LicenseEmailInput,
+  type OwnerTransferEmailInput,
   type RenderedEmail,
   renderContactMessageEmail,
+  renderLicenseEmail,
+  renderOwnerTransferEmail,
   renderSignInCodeEmail,
   renderTeamInviteEmail,
   renderWelcomeEmail,
   type WelcomeEmailInput,
 } from "./email-templates";
+
+interface EmailRelay {
+  fetch(request: Request): Promise<Response>;
+}
 
 export interface SmtpEmailConfig {
   host: string;
@@ -18,6 +26,7 @@ export interface SmtpEmailConfig {
   username: string;
   password: string;
   from: string;
+  relay?: EmailRelay;
 }
 
 export interface SmtpEmailMessage {
@@ -34,15 +43,18 @@ export interface SmtpTeamInviteMessage {
   role: "admin" | "member";
 }
 
+export type SmtpOwnerTransferMessage = OwnerTransferEmailInput & { email: string };
+
 export type SmtpContactMessage = ContactMessageEmailInput;
 
 export interface SmtpWelcomeMessage extends WelcomeEmailInput {
   email: string;
 }
 
-interface PreparedEmailMessage {
+export type SmtpLicenseMessage = LicenseEmailInput & { email: string };
+
+export interface PreparedEmailMessage {
   email: string;
-  /** The address a reply goes to, when it is not the sender. */
   replyTo?: string;
   content: RenderedEmail;
 }
@@ -50,7 +62,6 @@ interface PreparedEmailMessage {
 interface SmtpAttemptState {
   submissionStarted: boolean;
   accepted: boolean;
-  // Milliseconds from the connect call to each reply, for the timing log. No addresses or content.
   replyAt: Record<string, number>;
 }
 
@@ -61,8 +72,6 @@ interface SmtpSocket {
   close(): void | Promise<void>;
 }
 
-// Carries the reply that refused a stage. `message` keeps the same `smtp_<stage>_failed` shape the
-// service logs and tests read, so only the added fields are new.
 class SmtpReplyError extends Schema.TaggedError<SmtpReplyError>()("SmtpReplyError", {
   stage: Schema.String,
   replyCode: Schema.Number,
@@ -92,55 +101,40 @@ export type SmtpConnector = (
 ) => SmtpSocket;
 
 export const EMAIL_CODE_DELIVERY_BUDGET_MS = 25_000;
-// `auth-service` answers 429 for this message instead of a permanent 502. Every delivery method
-// raises it, so the service stays free of provider detail.
 export const RATE_LIMITED_DELIVERY_ERROR = "email_delivery_rate_limited";
-/** The messages of a send that the server may have taken, so the recipient can still get it. */
 export const AMBIGUOUS_DELIVERY_ERRORS: ReadonlySet<string> = new Set([
   "smtp_delivery_unknown",
   "email_delivery_unknown",
 ]);
-// A sender-limit refusal that arrives with a permanent 5xx reply. Namecheap Private Email answers
-// `554 5.7.1 <DATA>: Data command rejected: Reject: too many messages from sender in last 60
-// minutes` when the hourly quota of the sending mailbox is spent, which is a temporary condition
-// reported with a permanent code. Recipient-side limits such as `552 Mailbox quota exceeded` must
-// not match: the sender can do nothing about those, and a countdown would be a lie.
 const SENDER_LIMIT_REPLY = /too many (?:messages|emails|recipients)|(?:sending|send|message|rate) limit|rate limited/iu;
 const SMTP_TIMEOUT_MS = 7_500;
 const SMTP_CLOSE_TIMEOUT_MS = 250;
 const SMTP_MAX_ATTEMPTS = 3;
+const RELAY_URL = "https://openbot-email-relay.internal/send";
+const RELAY_TIMEOUT_MS = EMAIL_CODE_DELIVERY_BUDGET_MS + 5_000;
 const EMAIL_PATTERN = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+$/iu;
 
-export const sendPrivateEmailCode = Effect.fn("Smtp.sendPrivateEmailCode ")(function* (
-  config: SmtpEmailConfig,
+export const prepareEmailCode = Effect.fn("Email.prepareCode")(function* (
   message: SmtpEmailMessage,
-  connector?: SmtpConnector,
-) {
+): Effect.fn.Return<PreparedEmailMessage, SmtpFailure> {
   yield* smtpValidate(() => {
-    validateConfig(config);
     validateEmail(message.email, "recipient");
     if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/u.test(message.code)) {
       throw new Error("smtp_invalid_code");
     }
   });
-  return yield* sendPrivateEmail(
-    config,
-    {
-      email: message.email,
-      content: renderSignInCodeEmail({
-        code: message.code,
-        expiresInMinutes: Math.max(1, Math.ceil((message.expiresAt - Date.now()) / 60_000)),
-      }),
-    },
-    connector,
-  );
+  return {
+    email: message.email,
+    content: renderSignInCodeEmail({
+      code: message.code,
+      expiresInMinutes: Math.max(1, Math.ceil((message.expiresAt - Date.now()) / 60_000)),
+    }),
+  };
 });
 
-export const sendPrivateTeamInvite = Effect.fn("Smtp.sendPrivateTeamInvite ")(function* (
-  config: SmtpEmailConfig,
+export const prepareTeamInvite = Effect.fn("Email.prepareTeamInvite")(function* (
   message: SmtpTeamInviteMessage,
-  connector?: SmtpConnector,
-) {
+): Effect.fn.Return<PreparedEmailMessage, SmtpFailure> {
   yield* smtpValidate(() => {
     validateEmail(message.email, "recipient");
     validateEmail(message.inviterEmail, "inviter");
@@ -155,27 +149,47 @@ export const sendPrivateTeamInvite = Effect.fn("Smtp.sendPrivateTeamInvite ")(fu
       throw new Error("smtp_invalid_invite_url");
     }
   });
-  return yield* sendPrivateEmail(
-    config,
-    {
-      email: message.email,
-      content: renderTeamInviteEmail({
-        inviterEmail: message.inviterEmail,
-        serverName: message.serverName,
-        inviteUrl: message.inviteUrl,
-        role: message.role,
-      }),
-    },
-    connector,
-  );
+  return {
+    email: message.email,
+    content: renderTeamInviteEmail({
+      inviterEmail: message.inviterEmail,
+      serverName: message.serverName,
+      inviteUrl: message.inviteUrl,
+      role: message.role,
+    }),
+  };
 });
 
-/** Sends the welcome email of an account's first plan. A reply goes to the sending mailbox. */
-export const sendPrivateWelcomeEmail = Effect.fn("Smtp.sendPrivateWelcomeEmail")(function* (
-  config: SmtpEmailConfig,
+export const prepareOwnerTransferEmail = Effect.fn("Email.prepareOwnerTransfer")(function* (
+  message: SmtpOwnerTransferMessage,
+): Effect.fn.Return<PreparedEmailMessage, SmtpFailure> {
+  yield* smtpValidate(() => {
+    validateEmail(message.email, "recipient");
+    validateEmail(message.fromEmail, "inviter");
+    if (
+      !message.serverName.trim() ||
+      message.serverName.length > INPUT_LIMITS.serverName ||
+      hasHeaderBreak(message.serverName)
+    ) {
+      throw new Error("smtp_invalid_server_name");
+    }
+    if (!/^https:\/\/[^\s]+$/u.test(message.appUrl) && !/^http:\/\/localhost(:\d+)?\/[^\s]*$/u.test(message.appUrl)) {
+      throw new Error("smtp_invalid_invite_url");
+    }
+  });
+  return {
+    email: message.email,
+    content: renderOwnerTransferEmail({
+      fromEmail: message.fromEmail,
+      serverName: message.serverName,
+      appUrl: message.appUrl,
+    }),
+  };
+});
+
+export const prepareWelcomeEmail = Effect.fn("Email.prepareWelcome")(function* (
   message: SmtpWelcomeMessage,
-  connector?: SmtpConnector,
-) {
+): Effect.fn.Return<PreparedEmailMessage, SmtpFailure> {
   yield* smtpValidate(() => {
     if (
       !message.serverName.trim() ||
@@ -185,27 +199,26 @@ export const sendPrivateWelcomeEmail = Effect.fn("Smtp.sendPrivateWelcomeEmail")
       throw new Error("smtp_invalid_server_name");
     }
   });
-  return yield* sendPrivateEmail(
-    config,
-    { email: message.email, content: renderWelcomeEmail({ plan: message.plan, serverName: message.serverName }) },
-    connector,
-  );
+  return { email: message.email, content: renderWelcomeEmail({ plan: message.plan, serverName: message.serverName }) };
 });
 
-/** Sends a message from the site's contact form to the sending mailbox. A reply goes to the visitor. */
-export const sendPrivateContactMessage = Effect.fn("Smtp.sendPrivateContactMessage")(function* (
-  config: SmtpEmailConfig,
+export function prepareLicenseEmail(message: SmtpLicenseMessage): Effect.Effect<PreparedEmailMessage> {
+  return Effect.sync(() => ({ email: message.email, content: renderLicenseEmail(message) }));
+}
+
+export function prepareContactMessage(
+  recipient: string,
   message: SmtpContactMessage,
-  connector?: SmtpConnector,
-) {
-  return yield* sendPrivateEmail(
-    config,
-    { email: config.from, replyTo: message.email, content: renderContactMessageEmail(message) },
-    connector,
-  );
-});
+): Effect.Effect<PreparedEmailMessage> {
+  return Effect.sync(() => ({ email: recipient, replyTo: message.email, content: renderContactMessageEmail(message) }));
+}
 
-const sendPrivateEmail = Effect.fn("SmtpEmail.send")(function* (
+export const AUTOMATED_EMAIL_HEADERS = {
+  "Auto-Submitted": "auto-generated",
+  "X-Auto-Response-Suppress": "All",
+} as const;
+
+export const sendPrivateEmail = Effect.fn("SmtpEmail.send")(function* (
   config: SmtpEmailConfig,
   message: PreparedEmailMessage,
   connector?: SmtpConnector,
@@ -216,6 +229,7 @@ const sendPrivateEmail = Effect.fn("SmtpEmail.send")(function* (
   if (replyTo !== undefined) yield* smtpValidate(() => validateEmail(replyTo, "reply_to"));
   const { subject } = message.content;
   if (!subject || subject.length > 160 || hasHeaderBreak(subject)) return yield* new SmtpError("smtp_invalid_subject");
+  if (config.relay) return yield* sendThroughRelay(config.relay, config, message);
   const connect = connector ?? (yield* smtpCall(loadCloudflareConnector));
   for (let attempt = 1; attempt <= SMTP_MAX_ATTEMPTS; attempt += 1) {
     const result = yield* Effect.result(sendPrivateEmailAttempt(config, message, connect));
@@ -233,6 +247,67 @@ const sendPrivateEmail = Effect.fn("SmtpEmail.send")(function* (
   }
 });
 
+const RelayedEmail = Schema.Struct({
+  config: Schema.Struct({
+    host: Schema.String,
+    port: Schema.Number,
+    username: Schema.String,
+    password: Schema.String,
+    from: Schema.String,
+  }),
+  message: Schema.Struct({
+    email: Schema.String,
+    replyTo: Schema.optionalKey(Schema.String),
+    content: Schema.Struct({
+      subject: Schema.String,
+      preheader: Schema.String,
+      text: Schema.String,
+      html: Schema.String,
+    }),
+  }),
+});
+const RelayFailure = Schema.Struct({ error: Schema.String });
+const DELIVERY_ERROR_PATTERN = /^(?:smtp|email_delivery)_[a-z_]+$/u;
+
+const sendThroughRelay = Effect.fn("SmtpEmail.relay")(function* (
+  relay: EmailRelay,
+  config: SmtpEmailConfig,
+  message: PreparedEmailMessage,
+): Effect.fn.Return<void, SmtpFailure> {
+  const { relay: _relay, ...smtp } = config;
+  const unknown = () => new SmtpError("smtp_delivery_unknown");
+  const failure = yield* Effect.gen(function* () {
+    const response = yield* Effect.tryPromise({
+      try: (signal) =>
+        relay.fetch(
+          new Request(RELAY_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ config: smtp, message }),
+            signal,
+          }),
+        ),
+      catch: unknown,
+    });
+    if (response.status === 204) return null;
+    const body = yield* Effect.tryPromise({ try: () => response.json(), catch: unknown });
+    const decoded = Schema.decodeUnknownOption(RelayFailure)(body);
+    if (Option.isNone(decoded) || !DELIVERY_ERROR_PATTERN.test(decoded.value.error)) return unknown();
+    return new SmtpError(decoded.value.error);
+  }).pipe(Effect.timeoutOrElse({ duration: RELAY_TIMEOUT_MS, orElse: () => Effect.fail(unknown()) }));
+  if (failure) return yield* failure;
+});
+
+export const sendRelayedEmail = Effect.fn("SmtpEmail.sendRelayed")(function* (
+  request: Request,
+  connector?: SmtpConnector,
+): Effect.fn.Return<void, SmtpFailure> {
+  const invalid = () => new SmtpError("smtp_invalid_relay_request");
+  const body = yield* Effect.tryPromise({ try: () => request.json(), catch: invalid });
+  const { config, message } = yield* Schema.decodeUnknownEffect(RelayedEmail)(body).pipe(Effect.mapError(invalid));
+  return yield* sendPrivateEmail(config, message, connector);
+});
+
 const sendPrivateEmailAttempt = Effect.fn("SmtpEmail.attempt")(function* (
   config: SmtpEmailConfig,
   message: PreparedEmailMessage,
@@ -240,7 +315,7 @@ const sendPrivateEmailAttempt = Effect.fn("SmtpEmail.attempt")(function* (
 ): Effect.fn.Return<void, SmtpFailure> {
   const startedAt = Date.now();
   const state: SmtpAttemptState = { submissionStarted: false, accepted: false, replyAt: {} };
-  const outcome: { error: SmtpFailure | null; closeConfirmed: boolean } = { error: null, closeConfirmed: false };
+  const outcome: { error: SmtpFailure | null } = { error: null };
   yield* Effect.acquireUseRelease(
     Effect.gen(function* () {
       const socket = yield* smtpValidate(() =>
@@ -257,7 +332,6 @@ const sendPrivateEmailAttempt = Effect.fn("SmtpEmail.attempt")(function* (
     }),
     ({ session }) =>
       Effect.gen(function* () {
-        // Observe the deadline without stopping the session before socket closure confirms its final state.
         const result = yield* Fiber.join(session).pipe(
           Effect.timeoutOrElse({
             duration: SMTP_TIMEOUT_MS,
@@ -273,8 +347,8 @@ const sendPrivateEmailAttempt = Effect.fn("SmtpEmail.attempt")(function* (
       }),
     ({ socket, session }) =>
       Effect.gen(function* () {
-        outcome.closeConfirmed = yield* closeSmtpSocket(socket);
         yield* Fiber.interrupt(session);
+        yield* closeSmtpSocket(socket);
       }),
   );
   console.info("SMTP session timing:", {
@@ -284,18 +358,13 @@ const sendPrivateEmailAttempt = Effect.fn("SmtpEmail.attempt")(function* (
   });
   if (state.accepted) return;
   if (outcome.error && !isRetryableSmtpError(outcome.error)) return yield* outcome.error;
-  if (state.submissionStarted || !outcome.closeConfirmed) return yield* new SmtpError("smtp_delivery_unknown");
+  if (state.submissionStarted) return yield* new SmtpError("smtp_delivery_unknown");
   if (outcome.error) return yield* outcome.error;
   return yield* new SmtpError("smtp_delivery_unknown");
 });
 
-/** True when the socket confirms its close before the deadline. */
-function closeSmtpSocket(socket: SmtpSocket): Effect.Effect<boolean> {
-  return Effect.tryPromise(async () => socket.close()).pipe(
-    Effect.timeoutOption(SMTP_CLOSE_TIMEOUT_MS),
-    Effect.map(Option.isSome),
-    Effect.orElseSucceed(() => false),
-  );
+function closeSmtpSocket(socket: SmtpSocket): Effect.Effect<void> {
+  return Effect.tryPromise(async () => socket.close()).pipe(Effect.timeoutOption(SMTP_CLOSE_TIMEOUT_MS), Effect.ignore);
 }
 
 function normalizeSmtpError(error: unknown): SmtpFailure {
@@ -308,8 +377,6 @@ function wrapTransportError(): SmtpError {
   return new SmtpError("smtp_transport_failed");
 }
 
-// A 4xx reply is temporary by definition, so waiting is the right answer whichever stage refused.
-// A 5xx reply counts only when it names a sender-side message limit.
 function isSenderRateLimited(error: SmtpReplyError): boolean {
   if (error.replyCode >= 400 && error.replyCode < 500) return true;
   return SENDER_LIMIT_REPLY.test(error.replyText);
@@ -319,11 +386,6 @@ function isRetryableSmtpError(error: Error): boolean {
   return ["smtp_transport_failed", "smtp_timeout", "smtp_connection_closed"].includes(error.message);
 }
 
-// Each round trip to the relay costs about 190 ms from Europe, so the session sends as few as it
-// can: `AUTH PLAIN` carries the credentials in one command (RFC 4954), and with `PIPELINING`
-// (RFC 2920) the envelope and `DATA` leave in one write. The replies still arrive in order, so each
-// stage keeps its own refusal. The relay owns the message after the `250` that follows it, so the
-// session sends `QUIT` and does not wait for `221`.
 const runSmtpSession = Effect.fn("SmtpEmail.session")(function* (
   socket: SmtpSocket,
   config: SmtpEmailConfig,
@@ -403,7 +465,6 @@ class SmtpResponseReader {
     if (!expectedCodes.includes(responseCode)) {
       return yield* new SmtpReplyError(stage, responseCode, lines.join(" "));
     }
-    // The reply text without the code, such as `PIPELINING` from an `EHLO` reply.
     return lines.map((line) => line.slice(4));
   }).bind(this);
 
@@ -425,10 +486,6 @@ class SmtpResponseReader {
   });
 }
 
-// Plain text first and HTML last: a client shows the last part it can render. Both parts are
-// quoted-printable, so the message is 7-bit clean and no line passes the 998-octet limit, whatever
-// the relay supports. `Auto-Submitted` (RFC 3834) and `X-Auto-Response-Suppress` (Exchange and
-// Outlook) stop vacation and out-of-office replies to the sending mailbox.
 function createMimeMessage(from: string, message: PreparedEmailMessage): string {
   const boundary = `openbot-${crypto.randomUUID()}`;
   return dotStuff(
@@ -439,8 +496,7 @@ function createMimeMessage(from: string, message: PreparedEmailMessage): string 
       `Subject: ${encodeHeaderValue(message.content.subject)}`,
       `Date: ${new Date().toUTCString()}`,
       `Message-ID: <${crypto.randomUUID()}@openbot.run>`,
-      "Auto-Submitted: auto-generated",
-      "X-Auto-Response-Suppress: All",
+      ...Object.entries(AUTOMATED_EMAIL_HEADERS).map(([name, value]) => `${name}: ${value}`),
       "MIME-Version: 1.0",
       "Content-Type: multipart/alternative;",
       ` boundary="${boundary}"`,
@@ -460,8 +516,6 @@ function createMimeMessage(from: string, message: PreparedEmailMessage): string 
   );
 }
 
-// RFC 2047 encoded words for a subject with non-ASCII text, such as a server name in Polish. Each
-// word holds whole characters and stays under the 75-character limit.
 function encodeHeaderValue(value: string): string {
   if (/^[\x20-\x7e]*$/u.test(value)) return value;
   const words: string[] = [];
@@ -477,7 +531,6 @@ function encodeHeaderValue(value: string): string {
   return words.map((word) => `=?UTF-8?B?${encodeBase64(word)}?=`).join("\r\n ");
 }
 
-// RFC 2045 quoted-printable over UTF-8, with lines of at most 76 characters.
 function encodeQuotedPrintable(value: string): string {
   return value
     .replace(/\r?\n/gu, "\n")

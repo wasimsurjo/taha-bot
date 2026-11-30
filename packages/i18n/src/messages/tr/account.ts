@@ -20,6 +20,7 @@ export const messages = {
   "account.usage.notReported": "Limit bildirilmedi",
   "account.usage.value.notReported": "Bildirilmedi",
   "account.usage.providerNotReported": "Kullanım verisi yok",
+  "account.usage.readFailed": "Kullanım okunamadı",
   "account.usage.row.unavailable": "{name}, kullanılamıyor",
   "account.usage.row.notReported": "{name}, kullanım bildirilmedi",
   "account.usage.row.loading": "{name}, yükleniyor",
@@ -38,7 +39,12 @@ export const messages = {
   "account.usage.window.minutes": "{minutes} dk",
   "account.usage.window.cursorModels": "Cursor modelleri",
   "account.usage.window.otherModels": "Diğer modeller",
+  "account.usage.window.total": "Toplam",
   "account.usage.window.group": "{group} · {window}",
+  "account.usage.window.remaining": "{percent} kaldı",
+  "account.usage.paceLines": "Tempo çizgileri: {name}",
+  "account.usage.paceLines.show": "Tempo çizgilerini göster",
+  "account.usage.paceLines.hide": "Tempo çizgilerini gizle",
   "account.update.failedRetry": "Güncelleme başarısız oldu. Tekrar deneyin.",
   "account.update.managedByHost": "Ana makine yönetiyor",
   "account.update.restart": "Yeniden başlat",
@@ -54,6 +60,7 @@ export const messages = {
   "account.update.downloadLabel": "Güncellemeyi indir. Yeni güncelleme mevcut.",
   "account.update.available": "Yeni güncelleme mevcut",
   "account.update.ready": "Güncelleme hazır",
+  "account.update.notInstalled": "Yükleme başarısız",
   "account.update.progress": "Güncelleme indirme ilerlemesi",
   "account.login.connectingTitle": "OpenBot'a bağlanılıyor",
   "account.login.unavailableTitle": "Hizmet kullanılamıyor",
@@ -64,6 +71,8 @@ export const messages = {
   "account.login.unavailableDescription": "OpenBot şu anda hesap hizmetine ulaşamıyor.",
   "account.login.signInDescription":
     "Oturum açmak veya hesap oluşturmak için e-postanızı kullanın. Size tek kullanımlık bir kod göndereceğiz.",
+  "account.login.keyringChangedDescription":
+    "Sistem anahtarlığı son oturumunuzu kaybetti. OpenBot artık oturumları bu bilgisayardaki kendi dosyasında saklıyor. Bir kez daha oturum açın.",
   "account.login.codeAccepted": "Kodunuz kabul edildi.",
   "account.login.codeSent": "{email} adresine bir kod gönderdik.",
   "account.login.connectingSecurely": "Güvenli bir şekilde bağlanılıyor…",
@@ -101,4 +110,5 @@ export const messages = {
   "account.language.previous": "Önceki dil",
   "account.language.next": "Sonraki dil",
   "account.language.continue": "Devam et",
+  "account.language.change": "Dili değiştir",
 } as const satisfies PartialTranslation<typeof source>;

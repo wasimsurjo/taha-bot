@@ -19,7 +19,7 @@ import {
   FILES_LAUNCH_ROWS,
   FILES_LONG_NAME_ROWS,
   FILES_NOW,
-  FILES_OLD_RUNTIME_BYTES,
+  FILES_REMOVABLE_RUNTIMES,
   FILES_ROWS,
   FILES_STATUS_ROWS,
 } from "./files-fixtures";
@@ -33,8 +33,6 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
-
-// Settings > Storage -------------------------------------------------------
 
 type OverviewArgs = Parameters<typeof StorageOverview>[0];
 
@@ -54,8 +52,9 @@ const overviewArgs = (): OverviewArgs => ({
   onOpenAgent: fn(),
   onOpenConversation: fn(),
   onClear: fn(async () => undefined),
-  oldRuntimeBytes: FILES_OLD_RUNTIME_BYTES,
-  onRemoveOldRuntimes: fn(async () => undefined),
+  runtimeBytes: FILES_REMOVABLE_RUNTIMES.bytes,
+  runtimeProviders: FILES_REMOVABLE_RUNTIMES.providers,
+  onRemoveRuntimes: fn(async () => undefined),
   onPreviewFile: fn(),
   onFileAction: fn(async () => undefined),
 });
@@ -75,7 +74,6 @@ export const StorageReady: Story = {
   render: () => <OverviewStage args={overviewArgs()} />,
 };
 
-// A member of a remote server reads the same page, without Clean up and without Delete.
 export const StorageMember: Story = {
   name: "Storage: Member",
   render: () => <OverviewStage args={{ ...overviewArgs(), hostName: "Studio server", canManage: false }} />,
@@ -187,8 +185,6 @@ export const StorageInRemoteServerSettings: Story = {
   ),
 };
 
-// Agent settings > Files ---------------------------------------------------
-
 const agentPanelArgs = {
   agent: STORY_AGENT,
   runtimeSettings: storyRuntimeSettings(STORY_AGENT),
@@ -264,8 +260,6 @@ export const AgentFilesLoading: Story = {
   render: () => <AgentFilesStory initiallyOpen loading />,
 };
 
-// Chat > Files ------------------------------------------------------------
-
 function ConversationStage(props: Partial<Parameters<typeof ConversationFilesPanel>[0]>) {
   return (
     <main class="agent-memories-story-stage files-story-chat">
@@ -310,8 +304,6 @@ export const ConversationLongNames: Story = {
   name: "Chat files: Long names",
   render: () => <ConversationStage files={FILES_LONG_NAME_ROWS} width={300} />,
 };
-
-// The shared list ----------------------------------------------------------
 
 function ListStage(props: Partial<Parameters<typeof FileList>[0]>) {
   return (

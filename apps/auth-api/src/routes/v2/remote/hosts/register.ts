@@ -7,6 +7,7 @@ import {
   apiError,
   json,
   remoteControlPlaneErrorResponse,
+  requestAdoptUnlinkedHostedSites,
   requestRemoteControlPlane,
   requestUser,
 } from "../../../../server/request-auth";
@@ -26,21 +27,24 @@ export const Route = createFileRoute("/v2/remote/hosts/register")({
               !isString(body.ownerMembershipId) ||
               !(body.rotateCredential === undefined || isBoolean(body.rotateCredential)) ||
               !(body.machineToken === undefined || isString(body.machineToken)) ||
+              !(body.automatic === undefined || isBoolean(body.automatic)) ||
               !(body.devicePublicKey === undefined || body.devicePublicKey === null || isString(body.devicePublicKey))
             ) {
               return apiError(400, "invalid_remote_request", "The host registration is invalid.");
             }
-            return json(
-              yield* requestRemoteControlPlane().registerHost(user, {
-                hostId: body.hostId,
-                name: body.name,
-                ownerMembershipId: body.ownerMembershipId,
-                devicePublicKey: body.devicePublicKey,
-                rotateCredential: body.rotateCredential,
-                machineToken: body.machineToken,
-              }),
-              201,
+            const registered = yield* requestRemoteControlPlane().registerHost(user, {
+              hostId: body.hostId,
+              name: body.name,
+              ownerMembershipId: body.ownerMembershipId,
+              devicePublicKey: body.devicePublicKey,
+              rotateCredential: body.rotateCredential,
+              machineToken: body.machineToken,
+              automatic: body.automatic,
+            });
+            yield* requestAdoptUnlinkedHostedSites(user.id, registered.hostId).pipe(
+              Effect.catch(() => Effect.sync(() => console.warn("hosted sites: unlinked site adoption failed"))),
             );
+            return json(registered, 201);
           }),
           remoteControlPlaneErrorResponse,
         ),

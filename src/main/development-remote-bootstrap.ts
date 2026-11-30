@@ -1,19 +1,6 @@
-import { Effect, Result } from "effect";
-/**
- * Everything `OPENBOT_DEV_REMOTE_ROLE` adds to startup: signing a throwaway account in against the
- * local account API, configuring the dev host, and handing the client the connection the host wrote
- * to a file in the dev runtime directory. None of it runs in a packaged build - `developmentRemoteRole`
- * is null unless the app is unpackaged and the variable is set to `host` or `client`.
- *
- * The two entry points below keep the positions they had in the construction sequence:
- * `applyDevelopmentRemoteAccount` must run after `teamStore.initialize()` and before `HostService`
- * is built, and `startDevelopmentRemoteRole` after `remoteServers.initialize()`. The client half
- * polls for thirty seconds and then throws, deliberately: a dev client with no remote server is a
- * failure worth seeing at startup rather than an empty window.
- */
-
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { Effect, Result } from "effect";
 import { z } from "zod";
 import type { CentralAuthManager } from "./central-auth-manager";
 import { developmentRemoteConnectionPath } from "./development-runtime-directory";
@@ -24,6 +11,19 @@ import { writeSetupState } from "./setup-store";
 import type { TeamStore } from "./team-store";
 
 export type DevelopmentRemoteRole = "host" | "client";
+export type DevelopmentClientTransport = "http" | "webrtc";
+
+const DEVELOPMENT_HOST_EMAIL = "openbot-dev-host@example.com";
+const DEVELOPMENT_CLIENT_EMAIL = "openbot-dev-client@example.com";
+
+export function readDevelopmentClientTransport(value: string | undefined): DevelopmentClientTransport {
+  return value === "webrtc" ? "webrtc" : "http";
+}
+
+export function readDevelopmentHostEmail(value: string | undefined): string {
+  const email = value?.trim().toLowerCase();
+  return email && /^[a-z0-9.-]{1,64}@example\.com$/u.test(email) ? email : DEVELOPMENT_HOST_EMAIL;
+}
 
 const developmentRemoteServerConnectionSchema: z.ZodType<DevelopmentRemoteServerConnection> = z.object({
   serverId: z.string().min(1),
@@ -39,6 +39,8 @@ const developmentRemoteServerConnectionSchema: z.ZodType<DevelopmentRemoteServer
 export interface DevelopmentRemoteAccountOptions {
   role: DevelopmentRemoteRole;
   testClientEnabled: boolean;
+  clientTransport: DevelopmentClientTransport;
+  hostEmail: string;
   centralAuth: CentralAuthManager;
   teamStore: TeamStore;
   setupFile: string;
@@ -48,13 +50,19 @@ export interface DevelopmentRemoteAccountOptions {
 export const applyDevelopmentRemoteAccount = Effect.fn("DevelopmentRemote.applyAccount")(function* ({
   role,
   testClientEnabled,
+  clientTransport,
+  hostEmail,
   centralAuth,
   teamStore,
   setupFile,
   setupCompleted,
 }: DevelopmentRemoteAccountOptions) {
   const email =
-    role === "host" ? (teamStore.getOwnerEmail() ?? "openbot-dev-host@example.com") : "openbot-dev-client@example.com";
+    role === "host"
+      ? (teamStore.getOwnerEmail() ?? hostEmail)
+      : clientTransport === "webrtc"
+        ? DEVELOPMENT_HOST_EMAIL
+        : DEVELOPMENT_CLIENT_EMAIL;
   const user = yield* ensureDevelopmentAccount(centralAuth, email);
   yield* teamStore.activateAccount(user);
   if (role === "host" && !teamStore.configured) {
@@ -76,6 +84,7 @@ export const applyDevelopmentRemoteAccount = Effect.fn("DevelopmentRemote.applyA
 export interface DevelopmentRemoteRoleOptions {
   role: DevelopmentRemoteRole;
   testClientEnabled: boolean;
+  clientTransport: DevelopmentClientTransport;
   host: HostService;
   remoteServers: RemoteServerManager;
 }
@@ -83,16 +92,18 @@ export interface DevelopmentRemoteRoleOptions {
 export const startDevelopmentRemoteRole = Effect.fn("DevelopmentRemote.startRole")(function* ({
   role,
   testClientEnabled,
+  clientTransport,
   host,
   remoteServers,
 }: DevelopmentRemoteRoleOptions) {
   if (role === "host") {
     yield* remoteCall(() => rm(developmentRemoteConnectionPath(), { force: true }));
     const status = yield* host.start();
-    if (status.phase !== "online") yield* host.startDevelopmentLocal();
+    if (status.phase !== "online") yield* host.startLoopbackOnly();
     if (testClientEnabled) yield* writeDevelopmentRemoteConnection(yield* host.createDevelopmentConnection());
     return;
   }
+  if (clientTransport === "webrtc") return;
   yield* connectDevelopmentRemoteServer(remoteServers);
 });
 
@@ -133,7 +144,6 @@ const writeDevelopmentRemoteConnection = Effect.fn("DevelopmentRemote.writeConne
   (connection: DevelopmentRemoteServerConnection) =>
     remoteCall(async () => {
       const path = developmentRemoteConnectionPath();
-      // `bun run dev` has already made the runtime directory owner-only; this covers a start without it.
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       await writeFile(path, `${JSON.stringify(connection)}\n`, { encoding: "utf8", mode: 0o600 });
     }),

@@ -1,27 +1,23 @@
-import { SKILL_CATEGORIES, type SkillCategory } from "@openbot/contracts/ipc";
+import type { SkillCategory } from "@openbot/contracts/ipc";
 import { Button, Heading, Input, Plus, Search, Text } from "@openbot/ui";
 import { useText } from "@openbot/ui/text";
-import { createEffect, For, Match, Show, Switch } from "solid-js";
-import { AgentGrid, AppRow } from "./MarketplaceCards";
-import { type FilterGroup, MarketplaceFilter } from "./MarketplaceFilter";
-import { ListingPanel } from "./MarketplaceParts";
-import { SkillLibrary } from "./MarketplaceSkills";
+import { createEffect, For, Match, Show, Switch, untrack } from "solid-js";
+import { AgentLibrary, agentFromSource } from "./MarketplaceAgents";
+import { AppRow } from "./MarketplaceCards";
+import { MarketplaceNoMatchPlush } from "./MarketplaceNoMatchPlush";
+import { MissingNotice } from "./MarketplaceParts";
+import { GroupHead, MarketplaceSearch, SkillLibrary } from "./MarketplaceSkills";
 import { CATEGORY_LABELS } from "./marketplace-listing";
+import type { MarketplaceApp } from "./marketplace-model";
 import {
   appCategories,
-  MARKETPLACE_TAB_LABEL,
   MARKETPLACE_TABS,
   type MarketplaceScope,
   type MarketplaceTab,
   matchesApp,
-  type OwnedFilter,
 } from "./marketplace-view";
 
-const DESCRIPTION = {
-  agents: "marketplace.description.agents",
-  apps: "marketplace.description.apps",
-  skills: "marketplace.description.skills",
-} as const;
+const APP_GROUP_LIMIT = 6;
 
 const NO_MATCH = {
   agents: "marketplace.noMatch.agents",
@@ -41,19 +37,6 @@ const SHOW_TAB = {
   skills: "marketplace.noMatch.showSkills",
 } as const;
 
-function ownedOf(value: string | null): OwnedFilter | null {
-  return value === "yes" || value === "no" ? value : null;
-}
-
-function categoryOf(value: string | null): SkillCategory | null {
-  return SKILL_CATEGORIES.find((category) => category === value) ?? null;
-}
-
-function owns(owned: OwnedFilter | null, have: boolean) {
-  return owned === null || (owned === "yes") === have;
-}
-
-/** A tab with nothing to show: the filters hide it, the search finds nothing, or the catalog is empty. */
 function NoMatch(props: {
   scope: MarketplaceScope;
   tab: MarketplaceTab;
@@ -67,6 +50,7 @@ function NoMatch(props: {
   const others = () => MARKETPLACE_TABS.filter((tab) => tab !== props.tab && props.counts()[tab] > 0);
   return (
     <div class="marketplace-empty">
+      <MarketplaceNoMatchPlush />
       <Text as="p" variant="body-sm" tone="muted">
         {props.filtered ? t("marketplace.noMatch.filters") : searching() ? t(NO_MATCH[props.tab]) : t(EMPTY[props.tab])}
       </Text>
@@ -104,15 +88,11 @@ function NoMatch(props: {
   );
 }
 
-/** The rows of each kind after the search and the filters, and their counts. The side panel shows the counts too. */
 export function createBrowseLists(scope: MarketplaceScope) {
   const { format } = useText();
   const model = () => scope.model;
   const state = () => scope.nav.state;
-  const agents = () =>
-    scope.agents
-      .items()
-      .filter((listing) => owns(state().agentsOwned, (model().agentState(listing) ?? "add") !== "add"));
+  const agents = () => scope.agents.items().filter((listing) => agentFromSource(listing, state().agentSource));
   const skills = () => scope.skills.items();
   const apps = () =>
     model()
@@ -129,7 +109,6 @@ export function createBrowseLists(scope: MarketplaceScope) {
     apps,
     counts,
     searching: () => state().query.trim() !== "",
-    /** A listing that pages shows "50+" while the server holds more rows than the loaded ones. */
     countLabel: (tab: MarketplaceTab) => {
       const more = (tab === "agents" && scope.agents.hasMore()) || (tab === "skills" && scope.skills.hasMore());
       return `${format.number(counts()[tab])}${more ? "+" : ""}`;
@@ -139,9 +118,18 @@ export function createBrowseLists(scope: MarketplaceScope) {
 
 export type BrowseLists = ReturnType<typeof createBrowseLists>;
 
-/** The apps by category, in two columns of rows. */
+function AppRows(props: { scope: MarketplaceScope; apps: readonly MarketplaceApp[] }) {
+  return (
+    <ul class="marketplace-app-list">
+      <For each={props.apps} keyed={(app) => app.id}>
+        {(app) => <AppRow scope={props.scope} app={app()} />}
+      </For>
+    </ul>
+  );
+}
+
 function AppList(props: { scope: MarketplaceScope; lists: BrowseLists }) {
-  const { t, format } = useText();
+  const { t } = useText();
   return (
     <Show
       when={props.lists.apps().length > 0}
@@ -157,18 +145,19 @@ function AppList(props: { scope: MarketplaceScope; lists: BrowseLists }) {
     >
       <For each={appCategories(props.lists.apps())} keyed={(group) => group.category}>
         {(group) => (
-          <section class="marketplace-app-group" aria-labelledby={`marketplace-apps-${group().category}`}>
-            <h4 id={`marketplace-apps-${group().category}`} class="marketplace-app-group-title">
-              {t(CATEGORY_LABELS[group().category])}
-              <span class="marketplace-app-group-count">{format.number(group().apps.length)}</span>
-            </h4>
-            {/* Each read of the host makes new app objects, so the rows are kept by id: the element
-                under the pointer or the focus stays. */}
-            <ul class="marketplace-app-list">
-              <For each={group().apps} keyed={(app) => app.id}>
-                {(app) => <AppRow scope={props.scope} app={app()} />}
-              </For>
-            </ul>
+          <section
+            class="marketplace-app-group"
+            aria-labelledby={`marketplace-apps-${group().category}`}
+            data-marketplace-shared={props.scope.nav.state.appGroup === group().category ? "" : undefined}
+          >
+            <GroupHead
+              id={`marketplace-apps-${group().category}`}
+              label={t(CATEGORY_LABELS[group().category])}
+              count={group().apps.length}
+              more={group().apps.length > APP_GROUP_LIMIT}
+              onSeeAll={() => props.scope.nav.go({ kind: "appGroup", category: group().category })}
+            />
+            <AppRows scope={props.scope} apps={group().apps.slice(0, APP_GROUP_LIMIT)} />
           </section>
         )}
       </For>
@@ -176,17 +165,47 @@ function AppList(props: { scope: MarketplaceScope; lists: BrowseLists }) {
   );
 }
 
-/** The list of the kind that the side panel selected: its title, the search and the filter, then the rows. */
+export function AppGroupPage(props: { scope: MarketplaceScope; category: SkillCategory }) {
+  const { t } = useText();
+  const category = untrack(() => props.category);
+  const nav = () => props.scope.nav;
+  const label = () => t(CATEGORY_LABELS[category]);
+  const apps = () =>
+    appCategories(props.scope.model.apps().filter((app) => matchesApp(app, nav().state.query))).find(
+      (group) => group.category === category,
+    )?.apps ?? [];
+  return (
+    <div class="marketplace-view marketplace-browse marketplace-skill-group-page" data-marketplace-shared="">
+      <header class="marketplace-browse-copy">
+        <Heading as="h3" size="lg" class="marketplace-browse-title">
+          {label()}
+        </Heading>
+      </header>
+      <div class="marketplace-toolbar marketplace-skill-group-bar">
+        <MarketplaceSearch nav={nav()} label={t("marketplace.skills.searchIn", { name: label() })} />
+      </div>
+      <Show
+        when={apps().length > 0}
+        fallback={
+          <Text as="p" variant="body" tone="muted">
+            {t("marketplace.noMatch.apps")}
+          </Text>
+        }
+      >
+        <section class="marketplace-skill-group-list" aria-label={label()}>
+          <AppRows scope={props.scope} apps={apps()} />
+        </section>
+      </Show>
+    </div>
+  );
+}
+
 export function MarketplaceBrowse(props: { scope: MarketplaceScope; lists: BrowseLists }) {
   const { t } = useText();
   const model = () => props.scope.model;
   const nav = () => props.scope.nav;
   const state = () => props.scope.nav.state;
-  const agents = () => props.lists.agents();
-  /** Add custom, on the Apps list for a user who can add a server. */
-  const addServer = () => (state().tab === "apps" ? model().addServer : undefined);
 
-  /* "Your skills" and the agents of each skill row need each agent's skills. */
   createEffect(
     () => state().tab,
     (tab) => {
@@ -194,53 +213,18 @@ export function MarketplaceBrowse(props: { scope: MarketplaceScope; lists: Brows
     },
   );
 
-  const categoryOptions = () =>
-    SKILL_CATEGORIES.map((category) => ({ value: category, label: t(CATEGORY_LABELS[category]) }));
-  const agentGroups = (): FilterGroup[] => [
-    /* A chosen status stays in the menu, so that the user can clear it. */
-    ...(state().agentsOwned !== null || props.scope.agents.items().some((item) => model().agentState(item) !== null)
-      ? [
-          {
-            legend: t("marketplace.filter.status"),
-            options: [
-              { value: "yes", label: t("marketplace.filter.added") },
-              { value: "no", label: t("marketplace.filter.notAdded") },
-            ],
-            value: state().agentsOwned,
-            set: (value: string | null) =>
-              nav().set((draft) => {
-                draft.agentsOwned = ownedOf(value);
-              }),
-          },
-        ]
-      : []),
-    {
-      legend: t("marketplace.filter.category"),
-      options: categoryOptions(),
-      value: state().agentCategory,
-      set: (value) =>
-        nav().set((draft) => {
-          draft.agentCategory = categoryOf(value);
-        }),
-    },
-  ];
-  const agentsFiltered = () => state().agentCategory !== null || state().agentsOwned !== null;
-  const clearAgentFilters = () =>
-    nav().set((draft) => {
-      draft.agentCategory = null;
-      draft.agentsOwned = null;
-    });
-  const clearSource = () =>
+  const clearSkillSource = () =>
     nav().set((draft) => {
       draft.skillSource = null;
     });
-
-  const sourceFiltered = () => state().skillSource !== null;
+  const clearAgentSource = () =>
+    nav().set((draft) => {
+      draft.agentSource = null;
+    });
 
   return (
-    <Show
-      when={state().tab !== "skills"}
-      fallback={
+    <Switch>
+      <Match when={state().tab === "skills"}>
         <SkillLibrary
           scope={props.scope}
           noMatch={
@@ -248,85 +232,69 @@ export function MarketplaceBrowse(props: { scope: MarketplaceScope; lists: Brows
               scope={props.scope}
               tab="skills"
               counts={props.lists.counts}
-              filtered={sourceFiltered()}
-              onClearFilters={clearSource}
+              filtered={state().skillSource !== null}
+              onClearFilters={clearSkillSource}
             />
           }
         />
-      }
-    >
-      <div class="marketplace-view marketplace-browse">
-        <header class="marketplace-browse-head">
-          <div class="marketplace-browse-copy">
-            <Heading as="h3" size="lg" class="marketplace-browse-title">
-              {t(MARKETPLACE_TAB_LABEL[state().tab])}
-            </Heading>
-            <Text as="p" variant="body" tone="muted">
-              {t(DESCRIPTION[state().tab])}
-            </Text>
-          </div>
-          <div class="marketplace-toolbar">
-            <label class="search-field marketplace-search">
-              <Search aria-hidden="true" />
-              <Input
-                type="search"
-                aria-label={t("marketplace.search.label")}
-                placeholder={t("marketplace.search.placeholder")}
-                value={state().query}
-                onInput={(event) => {
-                  const value = event.currentTarget.value;
-                  nav().set((draft) => {
-                    draft.query = value;
-                  });
-                }}
-              />
-            </label>
-            <Show when={addServer()}>
-              {(add) => (
-                <Button type="button" size="sm" onClick={() => add()()}>
+      </Match>
+      <Match when={state().tab === "agents"}>
+        <AgentLibrary
+          scope={props.scope}
+          noMatch={
+            <NoMatch
+              scope={props.scope}
+              tab="agents"
+              counts={props.lists.counts}
+              filtered={state().agentSource !== null}
+              onClearFilters={clearAgentSource}
+            />
+          }
+        />
+      </Match>
+      <Match when={state().tab === "apps"}>
+        <div class="marketplace-view marketplace-browse">
+          <header class="marketplace-browse-head">
+            <div class="marketplace-browse-copy">
+              <Heading as="h3" size="lg" class="marketplace-browse-title">
+                {t("marketplace.tab.apps")}
+              </Heading>
+              <Text as="p" variant="body" tone="muted">
+                {t("marketplace.description.apps")}
+              </Text>
+            </div>
+            <div class="marketplace-toolbar">
+              <label class="search-field marketplace-search">
+                <Search aria-hidden="true" />
+                <Input
+                  type="search"
+                  aria-label={t("marketplace.search.label")}
+                  placeholder={t("marketplace.search.placeholder")}
+                  value={state().query}
+                  onInput={(event) => {
+                    const value = event.currentTarget.value;
+                    nav().set((draft) => {
+                      draft.query = value;
+                    });
+                  }}
+                />
+              </label>
+              <Show when={model().servers}>
+                <Button type="button" size="sm" onClick={() => nav().go({ kind: "server", id: null })}>
                   <Plus aria-hidden="true" />
                   {t("marketplace.app.addCustom")}
                 </Button>
-              )}
-            </Show>
-            <Show when={state().tab === "agents"}>
-              <MarketplaceFilter groups={agentGroups()} />
-            </Show>
-          </div>
-        </header>
-        <Switch>
-          <Match when={state().tab === "apps"}>
-            <div class="marketplace-stack">
-              <Show when={state().missingApp}>
-                <div class="marketplace-empty" role="alert">
-                  <Text as="p" variant="body-sm" tone="muted">
-                    {t("marketplace.plugins.missing")}
-                  </Text>
-                </div>
               </Show>
-              <AppList scope={props.scope} lists={props.lists} />
             </div>
-          </Match>
-          <Match when={state().tab === "agents"}>
-            <ListingPanel
-              listing={props.scope.agents}
-              loadingLabel={t("marketplace.loading.agents")}
-              count={agents().length}
-              empty={
-                <NoMatch
-                  scope={props.scope}
-                  tab="agents"
-                  counts={props.lists.counts}
-                  filtered={agentsFiltered()}
-                  onClearFilters={clearAgentFilters}
-                />
-              }
-            >
-              <AgentGrid scope={props.scope} items={agents()} />
-            </ListingPanel>
-          </Match>
-        </Switch>
-      </div>
-    </Show>
+          </header>
+          <div class="marketplace-stack">
+            <Show when={state().missingApp}>
+              <MissingNotice>{t("marketplace.plugins.missing")}</MissingNotice>
+            </Show>
+            <AppList scope={props.scope} lists={props.lists} />
+          </div>
+        </div>
+      </Match>
+    </Switch>
   );
 }

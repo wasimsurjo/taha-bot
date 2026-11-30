@@ -1,11 +1,13 @@
 import type { MarketplaceSkillSummary } from "@openbot/contracts/ipc";
+import type { MarketplaceListingLink } from "@openbot/contracts/marketplace-links";
 import {
   ArrowRight,
   Button,
   Check,
+  Circle,
   ErrorReference,
-  Heading,
   IconButton,
+  Link2,
   Plug,
   Puzzle,
   Skeleton,
@@ -18,32 +20,13 @@ import { useText } from "@openbot/ui/text";
 import type { JSX } from "@solidjs/web";
 import { createSignal, For, Match, Show, Switch } from "solid-js";
 import { CONNECTOR_LISTINGS } from "../connectors/connector-catalog";
+import { XTile } from "../settings/brand-marks";
 import { LogoTile } from "../settings/IntegrationLayout";
 import type { MarketplaceListing } from "./marketplace-listing";
-import type { MarketplaceApp } from "./marketplace-model";
+import type { MarketplaceApp, MarketplaceModel } from "./marketplace-model";
 
-/** The top of an agent or skill page. The window moves the focus to the title when the page opens. */
-export function PageHead(props: { media: JSX.Element; title: string; description: string; actions?: JSX.Element }) {
-  return (
-    <div class="marketplace-head">
-      {props.media}
-      <div class="marketplace-head-copy">
-        <Heading as="h3" size="lg" class="marketplace-page-title">
-          {props.title}
-        </Heading>
-        <Text as="p" variant="body-sm" tone="muted">
-          {props.description}
-        </Text>
-      </div>
-      {props.actions}
-    </div>
-  );
-}
-
-/** The part of a page that waits for the full listing: a status line, or the failure with Retry. */
 export function DetailState(props: {
   status: "loading" | "loaded" | "failed";
-  /** The code of the failed read, when it has one. */
   reference?: string | null | undefined;
   loadingLabel: string;
   onRetry: () => void;
@@ -73,69 +56,32 @@ export function DetailState(props: {
   );
 }
 
-/** A titled part of a page. */
-export function Block(props: {
-  id: string;
-  level: "h3" | "h4";
-  title: string;
-  description?: string;
-  aside?: JSX.Element;
-  children: JSX.Element;
-}) {
+export function CopyListingLink(props: { model: MarketplaceModel; link: MarketplaceListingLink }) {
+  const { t } = useText();
   return (
-    <section class="marketplace-block" aria-labelledby={props.id}>
-      <div class="marketplace-block-head">
-        <div class="marketplace-block-copy">
-          <Heading as={props.level} size="sm" id={props.id}>
-            {props.title}
-          </Heading>
-          <Show when={props.description}>
-            <Text variant="caption" tone="muted">
-              {props.description}
-            </Text>
-          </Show>
-        </div>
-        {props.aside}
-      </div>
-      {props.children}
-    </section>
+    <Button type="button" variant="outline" size="sm" onClick={() => props.model.copyListingLink(props.link)}>
+      <Link2 aria-hidden="true" />
+      {t("plugin.copyLink")}
+    </Button>
   );
 }
 
-/**
- * The facts column of a page. `dt` and `dd` stay direct children of the list: axe rejects a wrapper
- * per row.
- */
-export function Properties(props: { label: string; items: readonly { label: string; value: JSX.Element }[] }) {
+export function MissingNotice(props: { children: string }) {
   return (
-    <aside class="marketplace-side" aria-label={props.label}>
-      <dl class="marketplace-props">
-        <For each={props.items}>
-          {(entry) => (
-            <>
-              <dt>
-                <Text as="span" variant="caption" tone="muted">
-                  {entry.label}
-                </Text>
-              </dt>
-              <dd>
-                <Text as="span" variant="body-sm">
-                  {entry.value}
-                </Text>
-              </dd>
-            </>
-          )}
-        </For>
-      </dl>
-    </aside>
+    <div class="marketplace-empty" role="alert">
+      <Text as="p" variant="body-sm" tone="muted">
+        {props.children}
+      </Text>
+    </div>
   );
 }
 
-/** A state that has no action: "Added", "Connected". */
-export function Done(props: { children: JSX.Element }) {
+export function Done(props: { children: JSX.Element; off?: boolean }) {
   return (
-    <span class="marketplace-done">
-      <Check aria-hidden="true" />
+    <span class="marketplace-done" data-off={props.off ? "" : undefined}>
+      <Show when={props.off} fallback={<Check aria-hidden="true" />}>
+        <Circle aria-hidden="true" />
+      </Show>
       {props.children}
     </span>
   );
@@ -151,7 +97,6 @@ export function MenuCheck(props: { on: boolean }) {
   );
 }
 
-/** A skill's own icon, or a spark when it has none or the icon does not load. "row" is the tile of a list row. */
 export function SkillMark(props: { skill: Pick<MarketplaceSkillSummary, "iconUrl">; size: "sm" | "row" | "md" }) {
   const [failed, setFailed] = createSignal<string | null>(null);
   const url = () => (props.skill.iconUrl && props.skill.iconUrl !== failed() ? props.skill.iconUrl : null);
@@ -162,7 +107,6 @@ export function SkillMark(props: { skill: Pick<MarketplaceSkillSummary, "iconUrl
   );
 }
 
-/** A skill's icon, or the sparkles when it has none or the icon does not load. */
 export function SkillIcon(props: { url: string | null | undefined; onError?: (url: string) => void }) {
   const [failed, setFailed] = createSignal<string | null>(null);
   const url = () => (props.url && props.url !== failed() ? props.url : null);
@@ -182,7 +126,6 @@ export function SkillIcon(props: { url: string | null | undefined; onError?: (ur
   );
 }
 
-/** The mark of an app, without its tile. */
 export function AppMark(props: { app: MarketplaceApp }) {
   const [failed, setFailed] = createSignal<string | null>(null);
   const url = () => {
@@ -201,11 +144,13 @@ export function AppMark(props: { app: MarketplaceApp }) {
       <Match when={props.app.kind === "custom"}>
         <Plug aria-hidden="true" />
       </Match>
+      <Match when={props.app.kind === "x"}>
+        <XTile />
+      </Match>
     </Switch>
   );
 }
 
-/** The mark of an app, on its tile. */
 export function AppLogo(props: { app: MarketplaceApp; size?: "md" | "lg" }) {
   return (
     <LogoTile size={props.size ?? "md"}>
@@ -214,10 +159,6 @@ export function AppLogo(props: { app: MarketplaceApp; size?: "md" | "lg" }) {
   );
 }
 
-/**
- * Example requests on the listing's gradient, each with a Try arrow. The caption says why the arrows
- * are off.
- */
 export function TryCard(props: {
   seed: string;
   chip: { kind: "agent" | "skill" | "plugin"; name: string; icon: JSX.Element };
@@ -266,12 +207,10 @@ export function TryCard(props: {
   );
 }
 
-/** A listing's first load, its failure, its rows, and "Load more" while the server has more. */
 export function ListingPanel(props: {
   listing: MarketplaceListing<unknown>;
   loadingLabel: string;
   count: number;
-  /** False: no "Load more", as on the Skills tab, where each group has its own page. */
   paged?: boolean;
   empty: JSX.Element;
   children: JSX.Element;
@@ -304,14 +243,12 @@ export function ListingPanel(props: {
         </div>
       }
     >
-      {/* A failed "Load more" keeps the rows that loaded. */}
       <Show when={!props.listing.error() || props.count > 0} fallback={failure()}>
         <div class="marketplace-stack">
           <Show when={props.count > 0 || props.listing.pending()} fallback={props.empty}>
             {props.children}
           </Show>
           <Show when={!props.listing.error()} fallback={failure()}>
-            {/* A filter can hide each loaded row while a later page still holds a match. */}
             <Show when={props.paged !== false && props.listing.hasMore()}>
               <Button
                 type="button"

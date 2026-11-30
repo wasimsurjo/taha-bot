@@ -20,16 +20,16 @@ import {
   ItemTitle,
   Link2Off,
   Lock,
+  PlushLoader,
   Search,
   SettingsSection,
-  Spinner,
   Text,
   TriangleAlert,
   UserAvatar,
 } from "@openbot/ui";
 import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { useText } from "../../text";
-import { GitHubMark } from "./brand-marks";
+import { GitHubTile } from "./brand-marks";
 import {
   DangerZone,
   IntegrationPage,
@@ -41,14 +41,10 @@ import {
 } from "./IntegrationLayout";
 
 export interface GitHubConnectorPanelProps extends IntegrationPageSlots {
-  /** The joined server whose connection this is. Absent: this computer's. */
   hostName?: string | undefined;
   status: GitHubConnectorStatus;
-  /** True while an action runs. Every button waits for it. */
   busy: boolean;
-  /** Null while the first list is read. */
   repositories: GitHubConnectorRepositories | null;
-  /** Why the last list could not be read. */
   repositoriesError: string | null;
   onConnect: () => void;
   onCancel: () => void;
@@ -57,10 +53,19 @@ export interface GitHubConnectorPanelProps extends IntegrationPageSlots {
   onOpenInstall: () => void;
 }
 
-/**
- * The connect dialog shows one of these. `waiting` is before GitHub sends a code, `failed` is a
- * connect that stopped with no sign-in, and `connected` stays until the user closes the dialog.
- */
+export type GitHubConnection = Pick<
+  GitHubConnectorPanelProps,
+  | "hostName"
+  | "status"
+  | "busy"
+  | "repositories"
+  | "repositoriesError"
+  | "onConnect"
+  | "onCancel"
+  | "onOpenVerification"
+  | "onOpenInstall"
+>;
+
 type ConnectStep = "waiting" | "code" | "failed" | "connected";
 
 function connectStep(status: GitHubConnectorStatus, busy: boolean): ConnectStep {
@@ -69,7 +74,6 @@ function connectStep(status: GitHubConnectorStatus, busy: boolean): ConnectStep 
   return busy ? "waiting" : "failed";
 }
 
-/** The status of the connection, as its page header and every list of connectors show it. */
 export const GITHUB_STATUS = {
   disconnected: { status: "idle", label: "marketplace.app.notConnected" },
   pending: { status: "connecting", label: "connector.github.statusConnecting" },
@@ -77,13 +81,6 @@ export const GITHUB_STATUS = {
   expired: { status: "attention", label: "connector.github.statusExpired" },
 } as const satisfies Record<GitHubConnectorStatus["state"], { status: IntegrationStatus; label: AppTextKey }>;
 
-/**
- * The GitHub page of one OpenBot computer. The token never reaches this component: the status holds
- * the account name and, during a sign-in, the code that the user types.
- *
- * Connect opens a dialog that follows the status: the wait for a code, the code, and the result.
- * A sign-in that is pending when the page opens shows the same dialog. Disconnect asks first.
- */
 export function GitHubConnectorPanel(props: GitHubConnectorPanelProps) {
   const { t } = useText();
   const [connectOpen, setConnectOpen] = createSignal(false);
@@ -107,9 +104,7 @@ export function GitHubConnectorPanel(props: GitHubConnectorPanelProps) {
     props.onConnect();
   };
   const closeConnect = () => {
-    // Closing during the wait or the code stops the sign-in, as Cancel does.
-    const step = connectStep(props.status, props.busy);
-    if (step === "waiting" || step === "code") props.onCancel();
+    cancelRunning(props);
     setConnectOpen(false);
   };
   const confirmDisconnect = () => {
@@ -120,7 +115,7 @@ export function GitHubConnectorPanel(props: GitHubConnectorPanelProps) {
   return (
     <IntegrationPage
       class="github-connector"
-      logo={<GitHubMark />}
+      logo={<GitHubTile />}
       name={t("connector.github.title")}
       status={header().status}
       statusLabel={t(header().label)}
@@ -136,7 +131,6 @@ export function GitHubConnectorPanel(props: GitHubConnectorPanelProps) {
           </Button>
         </Show>
       }
-      // The dialog shows a failure while it is open, and the expired alert already tells the user why.
       failure={failure()}
       alert={
         <Show when={props.status.state === "expired"}>
@@ -195,7 +189,7 @@ export function GitHubConnectorPanel(props: GitHubConnectorPanelProps) {
         />
       </Show>
 
-      <ConnectDialog {...props} open={connectOpen()} onRetry={props.onConnect} onClose={closeConnect} />
+      <ConnectDialog {...props} open={connectOpen()} onClose={closeConnect} />
       <DisconnectDialog
         open={confirmOpen()}
         login={login()}
@@ -207,7 +201,6 @@ export function GitHubConnectorPanel(props: GitHubConnectorPanelProps) {
   );
 }
 
-/** GitHub's picture of the account, or its initials when there is none or it does not load. */
 function GitHubAvatar(props: { login: string; avatarUrl: string | null }) {
   return (
     <UserAvatar
@@ -327,12 +320,24 @@ function RepositoriesSection(props: {
   );
 }
 
-function ConnectDialog(props: GitHubConnectorPanelProps & { open: boolean; onRetry: () => void; onClose: () => void }) {
+function cancelRunning(connection: GitHubConnection) {
+  const step = connectStep(connection.status, connection.busy);
+  if (step === "waiting" || step === "code") connection.onCancel();
+}
+
+export function GitHubConnectDialog(props: GitHubConnection & { open: boolean; onClose: () => void }) {
+  const close = () => {
+    cancelRunning(props);
+    props.onClose();
+  };
+  return <ConnectDialog {...props} onClose={close} />;
+}
+
+function ConnectDialog(props: GitHubConnection & { open: boolean; onClose: () => void }) {
   const { t, sourceText } = useText();
   const step = () => connectStep(props.status, props.busy);
   const link = (): WizardLink => (step() === "connected" ? "connected" : step() === "failed" ? "broken" : "connecting");
   const noRepositories = () => props.repositories?.total === 0;
-  /** While the sign-in runs, closing the dialog cancels it. */
   const running = () => step() === "waiting" || step() === "code";
   const title = () => {
     switch (step()) {
@@ -365,7 +370,7 @@ function ConnectDialog(props: GitHubConnectorPanelProps & { open: boolean; onRet
       closeLabel={running() ? t("connector.github.cancelConnecting") : t("connector.github.close")}
       dismissible={!running()}
       onClose={props.onClose}
-      logo={<GitHubMark />}
+      logo={<GitHubTile />}
       link={link()}
       title={title()}
       description={description()}
@@ -409,7 +414,7 @@ function ConnectDialog(props: GitHubConnectorPanelProps & { open: boolean; onRet
             <Button type="button" size="sm" variant="ghost" onClick={props.onClose}>
               {t("connector.github.cancel")}
             </Button>
-            <Button type="button" size="sm" onClick={props.onRetry}>
+            <Button type="button" size="sm" onClick={props.onConnect}>
               {t("connector.github.connect")}
             </Button>
           </Match>
@@ -437,7 +442,7 @@ function ConnectDialog(props: GitHubConnectorPanelProps & { open: boolean; onRet
       <Switch>
         <Match when={step() === "waiting"}>
           <div class="github-connector-center">
-            <Spinner label={t("connector.github.waiting")} />
+            <PlushLoader size={48} label={t("connector.github.waiting")} />
           </div>
         </Match>
         <Match when={step() === "code" && props.status.userCode}>
@@ -445,7 +450,7 @@ function ConnectDialog(props: GitHubConnectorPanelProps & { open: boolean; onRet
             <>
               <DeviceCode code={code()} />
               <div class="github-connector-waiting" aria-live="polite">
-                <Spinner size="sm" />
+                <PlushLoader size={32} />
                 <Text variant="caption" tone="muted">
                   {t("connector.github.waiting")}
                 </Text>
@@ -493,7 +498,6 @@ function ConnectDialog(props: GitHubConnectorPanelProps & { open: boolean; onRet
   );
 }
 
-/** The code in large separate characters, because the user types it on another screen. */
 function DeviceCode(props: { code: string }) {
   const { t } = useText();
   return (
@@ -527,7 +531,7 @@ function DisconnectDialog(props: {
       open={props.open}
       closeLabel={t("connector.github.close")}
       onClose={props.onClose}
-      logo={<GitHubMark />}
+      logo={<GitHubTile />}
       link="broken"
       title={t("connector.github.disconnectConfirmTitle")}
       description={

@@ -1,14 +1,20 @@
+import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import type {
   BrowserActionHistoryEntry,
   BrowserDiagnosticEntry,
   BrowserEnvironment,
+  BrowserFocus,
   BrowserJsonValue,
+  BrowserLocation,
   BrowserSnapshot,
   BrowserTarget,
 } from "@openbot/contracts/ipc";
 import { type DynamicRecord, isBoolean, isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
-import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
+import { BROWSER_VIEW_MAX_CLIPBOARD_TEXT } from "@openbot/contracts/team-protocol/browser-view-v1";
+import { sourceText } from "@openbot/i18n/source";
+import { redactText } from "@openbot/logging";
+import { Deferred, Effect, Exit, Fiber, Option, Scope } from "effect";
 import type { NativeImage, WebContents } from "electron";
 import {
   BROWSER_CARD_FIELDS,
@@ -23,15 +29,20 @@ import {
   CARD_SELECT_OPTION_FUNCTION,
   cardFieldAccepts,
   cardFieldText,
+  LOADED_FROM_NETWORK,
   parseCardFieldDescription,
 } from "./browser-card-fill";
 import {
   buttonMask,
   dispatchMouseClick,
+  dispatchPointerMove,
   dispatchShortcut,
+  dispatchText,
   dispatchTextKey,
   modifierMask,
   namedKey,
+  type PointerPoint,
+  printableKeyCode,
   SHIFT_MODIFIER,
 } from "./browser-cdp-input";
 import {
@@ -39,13 +50,17 @@ import {
   CardValueScrub,
   collectBoundedSnapshot,
   collectFocus,
+  controlIdentity,
   cssObjectMatch,
+  describeTargetCandidates,
   fallbackRole,
   MAX_SNAPSHOT_SCANNED_NODES,
+  MAX_TARGET_CANDIDATES,
   pageContainsText,
   type SemanticMatch,
   type SnapshotTarget,
   semanticAxMatches,
+  type TargetCandidateText,
   type TargetRecord,
   visibleTextObjectMatches,
 } from "./browser-cdp-snapshot";
@@ -57,14 +72,24 @@ import {
   clamp,
   exceptionDescription,
   frameAutomationContextId,
+  frameIds,
   isFiniteNumber,
   isRecord,
+  isSessionGone,
   numberValue,
   recordValue,
   type SendCommand,
+  skipGoneFrame,
   stringValue,
 } from "./browser-cdp-values";
-import { type BrowserOperationError, browserCall, browserFailure, browserSync } from "./browser-effects";
+import { type DetectedChallenge, detectChallenge } from "./browser-challenge";
+import {
+  type BrowserOperationError,
+  browserCall,
+  browserFailure,
+  browserSync,
+  secureInputFailure,
+} from "./browser-effects";
 import {
   type BrowserFillFieldsProgress,
   type BrowserPreparedField,
@@ -73,16 +98,46 @@ import {
   fillPreparedFields,
 } from "./browser-fill-fields";
 import { describeBrowserTarget, stopLoadingAndWait, waitForLoading } from "./browser-navigation";
+import { guardedPress } from "./browser-press-guard";
 import { createFramePacer } from "./browser-screencast-pacing";
+import { probeSettle, SETTLE_BUSY_WAIT_MS, SETTLE_RESERVE_MS, waitForSettle } from "./browser-settle";
+import { CLICK_READ_TIMEOUT_MS, readClickTarget } from "./browser-user-click";
+import { BROWSER_VALUE_TOO_LARGE } from "./model-text-limit";
 import type { VaultCardSecret } from "./vault-items";
+
+export const SNAPSHOT_NAVIGATED_MESSAGE = "Page navigated during the browser snapshot. Take a fresh snapshot.";
 
 const ACTION_TIMEOUT_MS = 10_000;
 const WAIT_TIMEOUT_MS = 30_000;
+const BROWSER_LOCATION_DEFAULT_ACCURACY = 50;
+const PAGE_ANSWER_WAIT_MS = 2_000;
+const PAGE_ANSWER_RETRY_MS = 100;
 const MAX_RESULT_BYTES = 64 * 1024;
 const DOCUMENT_ID_PROPERTY = "__openbot_browser_document_id__";
 const MAX_SNAPSHOT_FRAMES = 12;
 const DOM_QUIET_MS = 250;
 const CHOOSER_WAIT_MS = 5_000;
+const DROP_FRAME_WAIT_MS = 1_500;
+const DROP_FRAME_SCRIPT = "new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))";
+const NEW_PAGE_MS = 1_500;
+const NEW_PAGE_FRAME_SCRIPT = `performance.now() - (performance.getEntriesByType("navigation")[0]?.responseStart ?? 0) < ${NEW_PAGE_MS} && ${DROP_FRAME_SCRIPT}`;
+
+const waitForFrame = Effect.fn("Browser.waitForFrame")(function* (
+  send: SendCommand,
+  sessionId: string | undefined,
+  deadline: number | undefined,
+  expression = DROP_FRAME_SCRIPT,
+) {
+  const frameWaitMs =
+    deadline === undefined
+      ? DROP_FRAME_WAIT_MS
+      : Math.min(DROP_FRAME_WAIT_MS, deadline - Date.now() - SETTLE_RESERVE_MS);
+  if (frameWaitMs <= 0) return;
+  yield* Effect.gen(function* () {
+    const contextId = yield* automationContextId(send, sessionId);
+    yield* send("Runtime.evaluate", { expression, contextId, awaitPromise: true }, sessionId);
+  }).pipe(Effect.timeoutOrElse({ duration: frameWaitMs, orElse: () => Effect.void }), Effect.ignore);
+});
 
 type ActionDispatch = () => void;
 
@@ -90,6 +145,14 @@ export interface SnapshotReadResult {
   snapshot: BrowserSnapshot;
   recommendImage: boolean;
   imageReason: string;
+  challenge: DetectedChallenge | null;
+}
+
+export interface BrowserPageStatus {
+  title: string;
+  url: string;
+  loading: boolean;
+  focus: BrowserFocus | null;
 }
 
 export interface BrowserUploadAssignment {
@@ -103,18 +166,16 @@ export interface SnapshotContext {
   environment: BrowserEnvironment;
   diagnostics: BrowserDiagnosticEntry[];
   actions: BrowserActionHistoryEntry[];
+  deadline: number;
 }
 
 export interface BrowserScreencastOptions {
   quality: number;
   maxWidth: number;
   maxHeight: number;
-  /**
-   * The page size, in CSS pixels, that the viewer asks the page to keep while it watches. A tab that
-   * fills the panel otherwise changes size with the host's window. A tab with a size of its own
-   * keeps that size.
-   */
   viewport?: { width: number; height: number };
+  onPageCopy?: (text: string) => void;
+  watchDialogs?: boolean;
 }
 
 export interface BrowserScreencastFrame {
@@ -124,7 +185,6 @@ export interface BrowserScreencastFrame {
   image: Uint8Array;
 }
 
-/** Pointer and key input in the page's own CSS pixels. */
 export type BrowserViewportInput =
   | {
       type: "pointer";
@@ -141,13 +201,6 @@ export type BrowserViewportInput =
   | { type: "paste"; text: string }
   | { type: "cut"; text: string };
 
-/**
- * The focused element and its document, past open shadow roots and into frames of the page's own
- * origin. A frame of another origin is closed to the automation world, so focus there stops at the
- * frame. An element in a frame belongs to that frame's realm, so it is known by its tag, not by
- * `instanceof`. A field's selection is not part of `getSelection()`, and a password field gives
- * nothing, as it does for a user's copy.
- */
 const FOCUSED_SELECTION = `
   let doc = document;
   let active = doc.activeElement;
@@ -171,42 +224,96 @@ const FOCUSED_SELECTION = `
     return selection?.toString() ?? "";
   };`;
 
-/**
- * The frame element that holds focus when this world cannot look inside it, or null when the focus
- * is in reach. A same-origin frame is walked into by `FOCUSED_SELECTION` itself.
- */
 const FOCUSED_FRAME_SCRIPT = `(() => {${FOCUSED_SELECTION}
   return active?.tagName === "IFRAME" || active?.tagName === "FRAME" ? active : null;
 })()`;
 
-/** Frames inside frames. Past this the focus is treated as in the last frame reached. */
 const MAX_FOCUSED_FRAME_DEPTH = 8;
+const CLICK_PRESS_ATTEMPTS = 3;
 
-/**
- * The page's selection, read in the automation world so the page's own scripts cannot answer for it.
- * A selection longer than `max` answers null. An `email` or `number` input has no selection to read.
- */
+const COUNT_TYPED_KEYS = `
+  globalThis.openbotTypedKeys?.view.removeEventListener('keydown', globalThis.openbotTypedKeys.listener, true);
+  const typedKeys = {
+    view: this.ownerDocument.defaultView, count: 0, text: 'value' in this ? String(this.value) : this.textContent,
+    listener: () => { typedKeys.count += 1; },
+  };
+  typedKeys.view.addEventListener('keydown', typedKeys.listener, true);
+  globalThis.openbotTypedKeys = typedKeys;`;
+const TYPED_KEY_ARRIVED_FUNCTION = `function(expected) {
+  const typedKeys = globalThis.openbotTypedKeys;
+  if (!typedKeys) return true;
+  typedKeys.view.removeEventListener('keydown', typedKeys.listener, true);
+  globalThis.openbotTypedKeys = undefined;
+  const text = 'value' in this ? String(this.value) : this.textContent;
+  return typedKeys.count >= expected || text !== typedKeys.text;
+}`;
+const SAVE_TYPED_TEXT_FUNCTION = `function() {
+  if (globalThis.openbotTypedKeys) globalThis.openbotTypedKeys.text = 'value' in this ? String(this.value) : this.textContent;
+}`;
+const PASTE_APPLY_WAIT_MS = 1000;
+const PASTE_HANDLER_WAIT_MS = 50;
+const PASTE_TEXT_FUNCTION = `function(text) {
+  if ('value' in this || !this.isContentEditable) return false;
+  let host = this;
+  while (host.parentElement?.isContentEditable) host = host.parentElement;
+  const root = host.getRootNode();
+  const selection = () => typeof root.getSelection === 'function' ? root.getSelection() : host.ownerDocument.getSelection();
+  const state = () => JSON.stringify([host.textContent, selection()?.toString() ?? '']);
+  const before = state();
+  const focused = root.activeElement;
+  const range = selection()?.rangeCount ? selection().getRangeAt(0).cloneRange() : null;
+  const notTaken = () => {
+    if (host.contains(root.activeElement) && host.contains(selection()?.anchorNode ?? null)) return false;
+    focused?.focus({ preventScroll: true });
+    if (range) { selection()?.removeAllRanges(); selection()?.addRange(range); }
+    return false;
+  };
+  let elsewhere = false;
+  const taken = (records) => {
+    elsewhere ||= records.some((record) => !host.contains(record.target) && [...record.addedNodes].some((node) => node.nodeType === 1));
+    return elsewhere || state() !== before;
+  };
+  let finish = () => {};
+  const observer = new MutationObserver((records) => { if (taken(records)) finish(); });
+  observer.observe(host, { childList: true, subtree: true, characterData: true });
+  const form = host.closest('form');
+  if (form) observer.observe(form, { childList: true, subtree: true });
+  const data = new DataTransfer();
+  data.setData('text/plain', text);
+  const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true, composed: true });
+  const stopped = !this.dispatchEvent(event);
+  if (!stopped) {
+    observer.disconnect();
+    return new Promise((resolve) => setTimeout(() => resolve(notTaken()), ${PASTE_HANDLER_WAIT_MS}));
+  }
+  if (taken(observer.takeRecords())) { observer.disconnect(); return true; }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => finish(), ${PASTE_APPLY_WAIT_MS});
+    finish = () => { observer.disconnect(); clearTimeout(timer); resolve(taken(observer.takeRecords()) || notTaken()); };
+  });
+}`;
+
+const HOLDS_FOCUS_FUNCTION = `function() {
+  if (!this.isConnected) return false;
+  for (let node = this;;) {
+    const root = node.getRootNode();
+    if (root.activeElement !== node) return false;
+    if (root.nodeType === Node.DOCUMENT_NODE) return true;
+    node = root.host;
+  }
+}`;
+
 const SELECTION_TEXT_SCRIPT = `(max) => {${FOCUSED_SELECTION}
   const text = selected();
   return text.length > max ? null : text;
 }`;
 
-/**
- * The second half of a cut, once its text is on the member's clipboard. It deletes only the same
- * selection, and only where the user could have typed over it: a selection that changed meanwhile
- * is not the text the member has.
- */
 const CUT_SCRIPT = `(expected) => {${FOCUSED_SELECTION}
   const editable = isField ? !active.readOnly && !active.disabled : active?.isContentEditable === true;
   if (!editable || selected() !== expected) return false;
   return doc.execCommand("delete");
 }`;
 
-/**
- * A paste event on the focused element, carrying the member's text, as a real paste fires one. A page
- * that handles it - an editor that formats the text, a code form split over several fields - cancels
- * it, and the text is inserted only when nothing did.
- */
 const PASTE_EVENT_SCRIPT = `(text) => {${FOCUSED_SELECTION}
   const data = new DataTransfer();
   data.setData("text/plain", text);
@@ -214,58 +321,139 @@ const PASTE_EVENT_SCRIPT = `(text) => {${FOCUSED_SELECTION}
   return (active ?? doc.body).dispatchEvent(event);
 }`;
 
-/** The letter of a shortcut. On a layout whose letters are not Latin, it is the key's place. */
+const PAGE_COPY_RETRY_MS = 500;
+const PAGE_COPY_SCRIPT = `(() => {
+  const key = Symbol.for("openbot.pageCopy");
+  let state = globalThis[key];
+  if (!state) {
+    state = { waits: [] };
+    Object.defineProperty(globalThis, key, { value: state });
+    const active = () => navigator.userActivation?.isActive === true;
+    const report = (text) => {
+      if (typeof text !== "string" || text.length === 0 || text.length > ${BROWSER_VIEW_MAX_CLIPBOARD_TEXT}) return;
+      const waits = state.waits;
+      state.waits = [];
+      for (const wake of waits) wake(text);
+    };
+    const proto = globalThis.Clipboard?.prototype;
+    const writeText = proto?.writeText;
+    if (writeText) proto.writeText = { writeText(text) { if (active()) report(String(text)); return writeText.apply(this, arguments); } }.writeText;
+    const write = proto?.write;
+    if (write) proto.write = { write(items) {
+      if (active()) Promise.resolve().then(async () => {
+        for (const item of items) if (item.types.includes("text/plain")) return report(await (await item.getType("text/plain")).text());
+      }).catch(() => {});
+      return write.apply(this, arguments);
+    } }.write;
+    addEventListener("copy", (event) => {
+      if (!event.isTrusted || !active()) return;
+      const selection = String(getSelection() ?? "");
+      const data = event.clipboardData;
+      let set = null;
+      if (data) {
+        const setData = data.setData;
+        data.setData = function (type, value) {
+          const kind = String(type).toLowerCase();
+          if (kind === "text" || kind === "text/plain") set = String(value);
+          return setData.apply(this, arguments);
+        };
+      }
+      setTimeout(() => report(event.defaultPrevented ? set : selection));
+    }, true);
+  }
+  return new Promise((resolve) => { state.waits.push(resolve); });
+})()`;
+
+function pageCopies(send: SendCommand, onPageCopy: (text: string) => void): Effect.Effect<never> {
+  return Effect.forever(
+    send("Runtime.evaluate", { expression: PAGE_COPY_SCRIPT, awaitPromise: true, returnByValue: true }).pipe(
+      Effect.flatMap((answer) => {
+        const text = answer.exceptionDetails === undefined ? recordValue(answer.result)?.value : undefined;
+        if (!isString(text)) return Effect.sleep(PAGE_COPY_RETRY_MS);
+        return Effect.sync(() => onPageCopy(text));
+      }),
+      Effect.catch(() => Effect.sleep(PAGE_COPY_RETRY_MS)),
+    ),
+  );
+}
+
 function shortcutLetter(key: string, code: string): string {
   if (/^[a-z]$/iu.test(key)) return key.toLowerCase();
   return /^Key[A-Z]$/u.test(code) ? code.slice(3).toLowerCase() : "";
 }
 
-/** Ctrl or Meta: either one is the command modifier, whichever system the client runs. */
 const COMMAND_MODIFIERS = 2 | 4;
+
+type BrowserDialogType = "alert" | "confirm";
+
+export interface BrowserDialog {
+  id: string;
+  type: BrowserDialogType;
+  message: string;
+  agent: boolean;
+}
+
+export interface BrowserDialogOwner {
+  threadId: string;
+  turnId: string;
+}
+
+interface DialogWatch {
+  owner: BrowserDialogOwner;
+  opened: Deferred.Deferred<BrowserDialog>;
+}
+
+const DIALOG_MESSAGE_LIMIT = 2_000;
+const PERSON_ACTIVATION_MS = 5_000;
+const CANCEL_DIALOGS_EVENT = "-cancel-dialogs";
+const RUN_DIALOG_EVENT = "-run-dialog";
+const DIALOG_CLOSED_ERROR = "This dialog is closed. A person answered it, or the page closed it. Read the tab again.";
+const DIALOG_FOR_PERSON_ERROR = "Only a person can answer this dialog in the tab. Ask the user to answer it.";
 
 export class BrowserCdpEngine {
   readonly #contents: WebContents;
-  /**
-   * The button a live view holds down. Chromium ends a drag at a move that names no button, so a
-   * move between a press and a release names this one.
-   */
   #viewButton: "left" | "middle" | "right" | null = null;
+  #pointer: { point: PointerPoint; sessionId: string | undefined } | null = null;
+  #viewPress: PointerPoint | null = null;
   #targets = new Map<string, TargetRecord>();
   #lastSnapshot: BrowserSnapshot | null = null;
   #environment: BrowserEnvironment | null = null;
-  /** The page sizes of the open views that asked for one. The newest one applies. */
+  #location: BrowserLocation | null = null;
+  #locationApplied = false;
   readonly #viewViewports: Array<{ width: number; height: number }> = [];
   #navigationGeneration = 0;
-  readonly #cardScrub = new CardValueScrub();
+  #documentGeneration = 0;
+  #settleTimedOutDocument = -1;
+  #emptyWaitedDocument = -1;
+  readonly #cardScrub: CardValueScrub;
 
   readonly prepareSecret = Effect.fn("BrowserCdp.prepareSecret")(function* (
     this: BrowserCdpEngine,
     targets: BrowserTarget[],
-    origin: string,
     submission: "on_input" | "enter" | "click",
-    submitTarget?: BrowserTarget,
+    submitTarget: BrowserTarget | undefined,
+    singlePassword: boolean,
   ): Effect.fn.Return<
     {
-      enter: (secret: string) => Effect.Effect<void, BrowserOperationError>;
-      clear: (secret: string) => Effect.Effect<boolean, BrowserOperationError>;
-      /**
-       * Which secret the fields are built for, so a fill that no user approves goes only there: every
-       * field is a password field, or every field asks for a one-time code, and no native submission of
-       * them or of the submit button is GET, which would put the value in a URL. The fingerprint check
-       * of `enter` keeps this true until the fill.
-       */
-      fields: { password: boolean; oneTimeCode: boolean };
+      enter: (
+        values: readonly string[],
+        vault: boolean,
+        onSubmitSent: () => void,
+      ) => Effect.Effect<void, BrowserOperationError>;
+      clear: (secrets: readonly string[]) => Effect.Effect<boolean, BrowserOperationError>;
+      hide: (secret: string, shown: boolean) => void;
+      kinds: Array<{ password: boolean; oneTimeCode: boolean }>;
+      hiddenPasswordFill: boolean;
+      servedByWorker: boolean;
+      origin: string;
     },
     BrowserOperationError
   > {
-    const generation = this.#navigationGeneration;
-    // A submitter that overrides the form to GET is part of it, so a page cannot add one while the
-    // vault read waits.
+    const generation = this.#documentGeneration;
     const fingerprintFields = `[this.localName, this.type, this.id, this.name, this.getAttribute('autocomplete'), this.getAttribute('aria-label'), this.form?.action, this.form?.method, [...(this.form?.elements ?? [])].some((element) => element.hasAttribute('formmethod') && element.getAttribute('formmethod').trim().toLowerCase() !== 'post')]`;
     const fingerprint = `function() { return JSON.stringify(${fingerprintFields}); }`;
     const nodes = yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
-        // Each failure names its target, so the agent can correct the one that is wrong.
         const labels = [
           ...targets.map((_, index) => (targets.length === 1 ? "The field target" : `Field target ${index + 1}`)),
           ...(submitTarget ? ["submitTarget"] : []),
@@ -283,21 +471,25 @@ export class BrowserCdpEngine {
               ),
             ),
           );
-        const inputs = nodes.slice(0, targets.length);
-        const button = submitTarget ? nodes[targets.length] : undefined;
+        const located: Array<{ backendNodeId: number; sessionId: string | undefined; contextId: number }> = [];
+        let fieldOrigin = "";
         for (const [index, node] of nodes.entries()) {
-          if (node.sessionId)
-            return yield* browserFailure(
-              new Error(`${labels[index]} is inside a frame. Secure input does not support frames, so use takeover.`),
-            );
-          const input = index < inputs.length;
-          const valid = yield* this.#callOnNode(
-            send,
-            node.backendNodeId,
-            `function(origin, input) { return this.isConnected && this.ownerDocument === document && location.origin === origin && (!input || (this.localName === 'input' && !this.disabled && !this.readOnly && ['password','text','tel','number'].includes(this.type))); }`,
-            [origin, input],
+          const input = index < targets.length;
+          const contextId = yield* this.#nodeFrameContextId(send, node.backendNodeId, node.sessionId).pipe(
+            Effect.catch(() => Effect.succeed(undefined)),
           );
-          if (valid !== true)
+          const valid =
+            contextId === undefined
+              ? false
+              : yield* this.#callOnNode(
+                  send,
+                  node.backendNodeId,
+                  `function(input) { return this.isConnected && this.ownerDocument === document && (location.protocol === 'https:' || location.protocol === 'http:') && (!input || (this.localName === 'input' && !this.disabled && !this.readOnly && ['password','text','tel','number'].includes(this.type))) ? location.origin : false; }`,
+                  [input],
+                  node.sessionId,
+                  contextId,
+                );
+          if (contextId === undefined || !isString(valid))
             return yield* browserFailure(
               new Error(
                 input
@@ -305,76 +497,176 @@ export class BrowserCdpEngine {
                   : `${labels[index]} is not on this page. Take a fresh snapshot and target the page's submit button.`,
               ),
             );
+          const first = located[0];
+          if (first && (first.sessionId !== node.sessionId || first.contextId !== contextId || fieldOrigin !== valid))
+            return yield* browserFailure(
+              new Error(`${labels[index]} is in another frame than the first field target. Target one form.`),
+            );
+          fieldOrigin = valid;
+          located.push({ backendNodeId: node.backendNodeId, sessionId: node.sessionId, contextId });
         }
+        const inputs = located.slice(0, targets.length);
+        const button = submitTarget ? located[targets.length] : undefined;
         if (new Set(inputs.map((node) => node.backendNodeId)).size !== inputs.length)
           return yield* browserFailure(new Error("Authentication fields must be distinct."));
         const fingerprints: string[] = [];
-        for (const [index, node] of nodes.entries()) {
-          const value = yield* this.#callOnNode(send, node.backendNodeId, fingerprint, []);
+        for (const [index, node] of located.entries()) {
+          const value = yield* this.#callOnNode(
+            send,
+            node.backendNodeId,
+            fingerprint,
+            [],
+            node.sessionId,
+            node.contextId,
+          );
           if (!isString(value))
             return yield* browserFailure(new Error(`${labels[index]} is no longer available. Take a fresh snapshot.`));
           fingerprints.push(value);
         }
-        // A native submission that could send the value in a URL: a form whose effective method is not
-        // POST (a form with no method is GET), or a submitter in it that overrides to GET. A field with
-        // no form is sent only by the page's own script.
-        const fields = { password: inputs.length > 0, oneTimeCode: inputs.length > 0 };
+        const kinds: Array<{ password: boolean; oneTimeCode: boolean }> = [];
+        const hiddenPasswords: boolean[] = [];
+        let servedByWorker = false;
         for (const node of inputs) {
           const kind = yield* this.#callOnNode(
             send,
             node.backendNodeId,
             `function() {
-              const form = this.form;
-              const overrides = (element) => element.hasAttribute('formmethod') && element.getAttribute('formmethod').trim().toLowerCase() !== 'post';
-              const posts = !form || (form.method === 'post' && ![...form.elements].some(overrides));
-              return { password: this.type === 'password', oneTimeCode: (this.getAttribute('autocomplete') ?? '').toLowerCase().split(/\\s+/).includes('one-time-code'), posts };
+              const words = (text) => text.replace(/([a-z])([A-Z0-9])/g, '$1 $2').toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+              const labelledBy = (this.getAttribute('aria-labelledby') ?? '').split(/\\s+/).map((id) => (id && this.getRootNode().getElementById?.(id)?.textContent) || '');
+              const named = words([this.id, this.name, this.getAttribute('aria-label') ?? '', this.getAttribute('placeholder') ?? '', this.title, ...[...(this.labels ?? [])].map((label) => label.textContent ?? ''), ...labelledBy].join(' '));
+              const codeWord = /totp|\\b(?:otp|2fa|mfa)+(?:code|token|pin)?\\b|\\bauthenticator\\b|\\bauthentication ?(?:app|code)\\b|\\bone ?time ?(?:code|password|passcode|pin)\\b|\\bverification ?code\\b|\\btwo ?(?:factor|step)\\b|\\bmulti ?factor\\b/;
+              const authenticatorForm = () => { const text = words(this.form?.innerText ?? ''); return /\\bauthenticator\\b|\\bauthentication ?app\\b|\\btotp\\b/.test(text) && !/\\be ?mail(?:ed)?\\b|\\bsms\\b|\\btext (?:message|messaged)\\b|\\btexted\\b/.test(text); };
+              const oneTimeCode = (this.getAttribute('autocomplete') ?? '').toLowerCase().split(/\\s+/).includes('one-time-code') || (['text', 'tel', 'number'].includes(this.type) && (codeWord.test(named) || (/\\b(?:pass)?code\\b/.test(named) && authenticatorForm())) && !/backup|recovery|mail|phone|sms|name|label|promo|coupon|voucher|discount|gift|invite|referral|zip|postal|country|card|cvc|cvv|csc/.test(named));
+              const shown = (element) => element.checkVisibility({ visibilityProperty: true });
+              const formInputs = [...(this.form?.elements ?? [])].filter((element) => element.localName === 'input' && element !== this);
+              const hiddenPassword = this.type === 'password' && !shown(this) && formInputs.some((element) => ['text', 'email', 'tel'].includes(element.type) && !element.disabled && !element.readOnly && shown(element)) && !formInputs.some((element) => element.type === 'password' && shown(element));
+              return { password: this.type === 'password' || (this.type === 'text' && !['', 'none'].includes(getComputedStyle(this).getPropertyValue('-webkit-text-security'))), oneTimeCode, hiddenPassword, network: ${LOADED_FROM_NETWORK} };
             }`,
             [],
+            node.sessionId,
+            node.contextId,
           );
-          const posts = isDynamicRecord(kind) && kind.posts === true;
-          fields.password &&= isDynamicRecord(kind) && kind.password === true && posts;
-          fields.oneTimeCode &&= isDynamicRecord(kind) && kind.oneTimeCode === true && posts;
+          kinds.push({
+            password: isDynamicRecord(kind) && kind.password === true,
+            oneTimeCode: isDynamicRecord(kind) && kind.oneTimeCode === true,
+          });
+          hiddenPasswords.push(isDynamicRecord(kind) && kind.hiddenPassword === true);
+          servedByWorker ||= !isDynamicRecord(kind) || kind.network !== true;
         }
-        if (button) {
-          const posts = yield* this.#callOnNode(
-            send,
-            button.backendNodeId,
-            `function() {
-              if (!this.form) return true;
-              if (this.hasAttribute('formmethod')) return this.getAttribute('formmethod').trim().toLowerCase() === 'post';
-              return this.form.method === 'post';
-            }`,
-            [],
+        const firstInput = inputs[0];
+        const companion =
+          singlePassword && firstInput && !kinds[0]?.password
+            ? yield* this.#hiddenPasswordOf(send, firstInput)
+            : undefined;
+        const companionFingerprint = companion
+          ? yield* this.#callOnNode(
+              send,
+              companion.backendNodeId,
+              fingerprint,
+              [],
+              companion.sessionId,
+              companion.contextId,
+            )
+          : undefined;
+        if (submission === "enter" && hiddenPasswords.at(-1))
+          return yield* browserFailure(
+            new Error(
+              "The password field is hidden, so Enter cannot be pressed in it. Use submission=click with the page's sign-in button as submitTarget.",
+            ),
           );
-          if (posts !== true) fields.password = fields.oneTimeCode = false;
-        }
-        return { inputs, button, fingerprints, fields };
+        return {
+          inputs,
+          button,
+          fingerprints,
+          kinds,
+          hiddenPasswords,
+          companion:
+            companion && isString(companionFingerprint)
+              ? { ...companion, fingerprint: companionFingerprint }
+              : undefined,
+          servedByWorker,
+          origin: fieldOrigin,
+        };
       }),
     );
-    if (generation !== this.#navigationGeneration)
+    if (generation !== this.#documentGeneration)
       return yield* browserFailure(new Error("Authentication page changed."));
-    const enter = (secret: string) =>
+    const writeHidden = (
+      send: SendCommand,
+      node: { backendNodeId: number; sessionId: string | undefined; contextId: number },
+      text: string,
+    ) =>
+      this.#callOnNode(
+        send,
+        node.backendNodeId,
+        `function(origin, text) {
+                if (!this.isConnected || this.ownerDocument !== document || location.origin !== origin || this.disabled || this.readOnly || this.type !== 'password') throw new Error('Authentication target changed.');
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(this, text);
+                this.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+                if (this.value !== text) throw new Error('Authentication field did not keep the value.');
+              }`,
+        [nodes.origin, text],
+        node.sessionId,
+        node.contextId,
+      );
+    const enter = (values: readonly string[], vault: boolean, onSubmitSent: () => void) =>
       Effect.gen({ self: this }, function* () {
         yield* Effect.gen({ self: this }, function* () {
           yield* this.#leaseEffect((send) =>
             Effect.gen({ self: this }, function* () {
-              if (generation !== this.#navigationGeneration)
+              if (generation !== this.#documentGeneration)
                 return yield* browserFailure(new Error("Authentication page changed."));
               for (const [index, node] of [...nodes.inputs, ...(nodes.button ? [nodes.button] : [])].entries()) {
-                if ((yield* this.#callOnNode(send, node.backendNodeId, fingerprint, [])) !== nodes.fingerprints[index])
+                if (
+                  (yield* this.#callOnNode(
+                    send,
+                    node.backendNodeId,
+                    fingerprint,
+                    [],
+                    node.sessionId,
+                    node.contextId,
+                  )) !== nodes.fingerprints[index]
+                )
                   return yield* browserFailure(new Error("Authentication target changed."));
                 const valid = yield* this.#callOnNode(
                   send,
                   node.backendNodeId,
                   `function(origin, input) { return this.isConnected && this.ownerDocument === document && location.origin === origin && (!input || (!this.disabled && !this.readOnly)); }`,
-                  [origin, nodes.inputs.includes(node)],
+                  [nodes.origin, nodes.inputs.includes(node)],
+                  node.sessionId,
+                  node.contextId,
                 );
                 if (valid !== true) return yield* browserFailure(new Error("Authentication target changed."));
               }
+              const { companion } = nodes;
+              if (vault && companion) {
+                if (
+                  (yield* this.#callOnNode(
+                    send,
+                    companion.backendNodeId,
+                    fingerprint,
+                    [],
+                    companion.sessionId,
+                    companion.contextId,
+                  )) !== companion.fingerprint
+                )
+                  return yield* browserFailure(new Error("Authentication target changed."));
+                const text = values[0];
+                if (text === undefined || values.length !== 1)
+                  return yield* browserFailure(new Error("Authentication target changed."));
+                yield* writeHidden(send, companion, text);
+              }
               for (const [index, node] of nodes.inputs.entries()) {
-                if (generation !== this.#navigationGeneration)
+                if (vault && companion) break;
+                if (generation !== this.#documentGeneration)
                   return yield* browserFailure(new Error("Authentication page changed."));
-                yield* send("DOM.focus", { backendNodeId: node.backendNodeId });
+                if (nodes.hiddenPasswords[index]) {
+                  const text = values[index];
+                  if (text === undefined) return yield* browserFailure(new Error("Authentication target changed."));
+                  yield* writeHidden(send, node, text);
+                  continue;
+                }
+                yield* send("DOM.focus", { backendNodeId: node.backendNodeId }, node.sessionId);
                 yield* this.#callOnNode(
                   send,
                   node.backendNodeId,
@@ -382,19 +674,22 @@ export class BrowserCdpEngine {
                 if (!this.isConnected || this.ownerDocument !== document || location.origin !== origin || this.disabled || this.readOnly) throw new Error('Authentication target changed.');
                 this.select();
               }`,
-                  [origin],
+                  [nodes.origin],
+                  node.sessionId,
+                  node.contextId,
                 );
-                if (generation !== this.#navigationGeneration)
+                if (generation !== this.#documentGeneration)
                   return yield* browserFailure(new Error("Authentication page changed."));
-                // Native entry emits trusted input events across shadow roots, as regular browser typing
-                // does. Synthetic value setters can leave component forms unaware of the filled field.
-                yield* send("Input.insertText", { text: nodes.inputs.length === 1 ? secret : secret[index] });
+                const text = values[index];
+                if (text === undefined) return yield* browserFailure(new Error("Authentication target changed."));
+                yield* send("Input.insertText", { text }, node.sessionId);
               }
-              if (submission === "on_input" || generation !== this.#navigationGeneration) return;
-              if (submission === "click" && nodes.button) {
+              if (submission === "on_input" || generation !== this.#documentGeneration) return;
+              const { button } = nodes;
+              if (submission === "click" && button) {
                 yield* this.#callOnNode(
                   send,
-                  nodes.button.backendNodeId,
+                  button.backendNodeId,
                   `function(origin, expected) {
                 return new Promise((resolve, reject) => {
                   const finish = (error) => { observer.disconnect(); clearTimeout(timer); error ? reject(new Error(error)) : resolve(); };
@@ -409,80 +704,107 @@ export class BrowserCdpEngine {
                   check();
                 });
               }`,
-                  [origin, nodes.fingerprints.at(-1)],
+                  [nodes.origin, nodes.fingerprints.at(-1)],
+                  button.sessionId,
+                  button.contextId,
                 );
-                const point = yield* this.#elementPointEffect(send, nodes.button.backendNodeId, true);
-                if (generation !== this.#navigationGeneration)
+                const { sessionId, ...point } = yield* this.#elementPointEffect(
+                  send,
+                  button.backendNodeId,
+                  true,
+                  button.sessionId,
+                );
+                if (generation !== this.#documentGeneration)
                   return yield* browserFailure(new Error("Authentication page changed."));
-                yield* dispatchMouseClick(send, point, "left", 1, 0);
+                onSubmitSent();
+                yield* dispatchMouseClick(send, point, "left", 1, 0, sessionId);
               } else if (submission === "enter") {
                 const last = nodes.inputs.at(-1);
                 if (!last) return yield* browserFailure(new Error("Authentication target changed."));
-                // An input handler can change the form after the fill; the click branch checks the same.
                 if (
-                  (yield* this.#callOnNode(send, last.backendNodeId, fingerprint, [])) !==
-                  nodes.fingerprints[nodes.inputs.length - 1]
+                  (yield* this.#callOnNode(
+                    send,
+                    last.backendNodeId,
+                    fingerprint,
+                    [],
+                    last.sessionId,
+                    last.contextId,
+                  )) !== nodes.fingerprints[nodes.inputs.length - 1]
                 )
                   return yield* browserFailure(new Error("Authentication target changed."));
-                yield* send("DOM.focus", { backendNodeId: last.backendNodeId });
-                yield* dispatchShortcut(send, "Enter");
+                yield* send("DOM.focus", { backendNodeId: last.backendNodeId }, last.sessionId);
+                onSubmitSent();
+                yield* dispatchShortcut(send, "Enter", last.sessionId);
               }
             }),
           );
         }).pipe(
-          Effect.catch(() =>
-            Effect.gen({ self: this }, function* () {
-              return yield* browserFailure(
-                new Error("Secure authentication could not be completed. Take over to check the page."),
-              );
-            }),
-          ),
+          Effect.catch((error) => {
+            const reason = secureInputFailure(error);
+            return Effect.fail(
+              browserFailure(
+                new Error(
+                  `Secure authentication could not be completed.${reason ? ` ${reason}` : ""} Take over to check the page.`,
+                ),
+              ),
+            );
+          }),
         );
       });
-    /**
-     * Empties the filled fields, attached or detached, and reports whether the document is now free
-     * of the value: every field is empty and no title, URL, text, value or attribute contains it.
-     */
-    const clear = (secret: string) =>
+    const clear = (secrets: readonly string[]) =>
       this.#leaseEffect((send) =>
         Effect.gen({ self: this }, function* () {
-          for (const node of nodes.inputs) {
+          for (const node of [...nodes.inputs, ...(nodes.companion ? [nodes.companion] : [])]) {
             const cleared = yield* this.#callOnNode(
               send,
               node.backendNodeId,
-              `function() { this.value = ''; return this.value === ''; }`,
+              `function() { this.value = ''; this.defaultValue = ''; return this.value === ''; }`,
               [],
+              node.sessionId,
+              node.contextId,
             ).pipe(Effect.catch(() => Effect.succeed(false)));
             if (cleared !== true) return false;
           }
-          const executionContextId = yield* automationContextId(send);
-          const scan = yield* send("Runtime.callFunctionOn", {
-            executionContextId,
-            functionDeclaration: SECRET_SCAN_FUNCTION,
-            arguments: [{ value: secret }],
-            returnByValue: true,
-          });
-          return !recordValue(scan.exceptionDetails) && recordValue(scan.result)?.value === false;
+          const field = nodes.inputs[0];
+          const documents = [
+            { executionContextId: yield* automationContextId(send), sessionId: undefined },
+            ...(field ? [{ executionContextId: field.contextId, sessionId: field.sessionId }] : []),
+          ];
+          for (const { executionContextId, sessionId } of documents)
+            for (const secret of secrets) {
+              const scan = yield* send(
+                "Runtime.callFunctionOn",
+                {
+                  executionContextId,
+                  functionDeclaration: SECRET_SCAN_FUNCTION,
+                  arguments: [{ value: secret }],
+                  returnByValue: true,
+                },
+                sessionId,
+              );
+              if (recordValue(scan.exceptionDetails) || recordValue(scan.result)?.value !== false) return false;
+            }
+          return true;
         }),
       ).pipe(Effect.catch(() => Effect.succeed(false)));
-    return { enter, clear, fields: nodes.fields };
+    const hide = (secret: string, shown: boolean) => this.#cardScrub.addDocumentSecret(secret, shown);
+    return {
+      enter,
+      clear,
+      hide,
+      kinds: nodes.kinds,
+      hiddenPasswordFill: nodes.companion !== undefined,
+      servedByWorker: nodes.servedByWorker,
+      origin: nodes.origin,
+    };
   });
 
-  /**
-   * Types a saved card into the fields that the agent named, in the main page or in an HTTPS payment
-   * frame that runs in its own process. Each field is checked before any value goes in: attached, in
-   * an HTTPS frame that `checkOrigin` allows, enabled, of a kind that takes the value, and for the
-   * number and the code, not in a form that sends its fields in the page address. When `allowFill`
-   * then refuses, nothing is typed and the result is empty; when it allows, it can prepare the tab
-   * first. Each field is then filled with native input after its identity is checked again. Snapshots
-   * hide the values from before the first one is typed.
-   */
   readonly fillCard = Effect.fn("BrowserCdp.fillCard")(function* (
     this: BrowserCdpEngine,
     targets: BrowserCardTargets,
     card: VaultCardSecret,
     policy: {
-      checkOrigin: (origin: string) => void;
+      checkOrigin: (origin: string, servedByWorker: boolean) => void;
       allowFill: () => Effect.Effect<boolean, BrowserOperationError>;
       onFill: () => void;
     },
@@ -497,6 +819,7 @@ export class BrowserCdpEngine {
           field: BrowserCardField;
           backendNodeId: number;
           sessionId?: string | undefined;
+          contextId: number;
           description: BrowserCardFieldDescription;
           text: string;
           fingerprint: string;
@@ -509,13 +832,23 @@ export class BrowserCdpEngine {
           const key = `${node.sessionId ?? "main"}:${node.backendNodeId}`;
           if (seen.has(key)) return yield* browserFailure(new Error("Each card field needs its own target."));
           seen.add(key);
+          const contextId = yield* this.#nodeFrameContextId(send, node.backendNodeId, node.sessionId);
+          if (contextId === undefined)
+            return yield* unavailable(field, "is unavailable here. Take a fresh snapshot, or use request_takeover.");
           const description = parseCardFieldDescription(
-            yield* this.#callOnNode(send, node.backendNodeId, CARD_FIELD_DESCRIPTION_FUNCTION, [], node.sessionId),
+            yield* this.#callOnNode(
+              send,
+              node.backendNodeId,
+              CARD_FIELD_DESCRIPTION_FUNCTION,
+              [],
+              node.sessionId,
+              contextId,
+            ),
           );
           if (!description?.connected)
             return yield* unavailable(field, "is unavailable here. Take a fresh snapshot, or use request_takeover.");
           if (!description.secure) return yield* unavailable(field, "is not in an HTTPS page. Use request_takeover.");
-          yield* browserSync(() => policy.checkOrigin(description.origin));
+          yield* browserSync(() => policy.checkOrigin(description.origin, !description.network));
           if (description.disabled || !cardFieldAccepts(field, description))
             return yield* unavailable(field, "is not an enabled field that takes this value.");
           if (description.sendsGet && (field === "number" || field === "securityCode"))
@@ -535,9 +868,10 @@ export class BrowserCdpEngine {
             CARD_FIELD_FINGERPRINT_FUNCTION,
             [],
             node.sessionId,
+            contextId,
           );
           if (!isString(fingerprint)) return yield* unavailable(field, "is unavailable. Take a fresh snapshot.");
-          fields.push({ field, ...node, description, text, fingerprint });
+          fields.push({ field, ...node, contextId, description, text, fingerprint });
         }
         if (!(yield* policy.allowFill())) return { filled: [], unconfirmed: [] };
         yield* browserSync(() => assertBeforeDeadline(deadline));
@@ -559,6 +893,7 @@ export class BrowserCdpEngine {
                 CARD_SELECT_OPTION_FUNCTION,
                 [entry.field === "expYear" ? "year" : "month", card.expMonth, card.expYear, entry.fingerprint],
                 entry.sessionId,
+                entry.contextId,
               );
               filled.push(entry.field);
               continue;
@@ -570,8 +905,8 @@ export class BrowserCdpEngine {
               CARD_FIELD_SELECT_FUNCTION,
               [entry.fingerprint],
               entry.sessionId,
+              entry.contextId,
             );
-            // Native entry sends trusted input events, so payment frames and masked fields take the value.
             yield* send("Input.insertText", { text: entry.text }, entry.sessionId);
             filled.push(entry.field);
             const holds = yield* this.#callOnNode(
@@ -580,6 +915,7 @@ export class BrowserCdpEngine {
               CARD_FIELD_CHECK_FUNCTION,
               [entry.text, entry.field !== "nameOnCard"],
               entry.sessionId,
+              entry.contextId,
             ).pipe(Effect.catch(() => Effect.succeed(false)));
             if (holds !== true) unconfirmed.push(entry.field);
           }
@@ -598,54 +934,94 @@ export class BrowserCdpEngine {
   });
   #retainDebugger = false;
   #ownsDebugger = false;
+  #idleDetach: NodeJS.Immediate | undefined;
+  #idleFocusOff = false;
+  #frozen = false;
   #closing = false;
   #disposed = false;
   readonly #scope = Scope.makeUnsafe();
-  /**
-   * How many leases are running. A lease detaches on the way out, and until this counter existed it
-   * detached whenever it was the one that had attached -- which is wrong as soon as two overlap. An
-   * operation that missed its deadline goes on running while the next one starts, so the one that
-   * finished first took the other's debugger down with it: `target closed while handling command` on
-   * the command in flight, then `No target available` for every command after it, on a page that was
-   * perfectly healthy.
-   */
   #activeLeases = 0;
+  readonly #dialogWatches = new Set<DialogWatch>();
+  #dialog: (BrowserDialog & { owner: BrowserDialogOwner | undefined }) | undefined;
+  #dialogChanged = Deferred.makeUnsafe<void>();
+  readonly #dialogListeners = new Set<() => void>();
+  #viewDialogWatches = 0;
+  #pageEnabled = false;
+  #dialogBoxPending = false;
+  #cancelDialogBox = false;
+  #dialogsReleased = false;
+  #acceptsPageAlert: ((message: string) => boolean) | undefined;
+  #personInputAt = Number.NEGATIVE_INFINITY;
   #highlightSessionId: string | undefined;
   readonly #uploadDocumentIds = new Set<string>();
   readonly #targetSessions = new Map<string, { sessionId: string; url: string }>();
 
-  constructor(contents: WebContents) {
+  constructor(contents: WebContents, cardScrub = new CardValueScrub()) {
     this.#contents = contents;
+    this.#cardScrub = cardScrub;
     contents.once("close", () => {
-      // Native teardown can start before isDestroyed() becomes true. Detaching a debugger
-      // during that interval can crash Electron; Chromium will dispose it with the page.
       this.#closing = true;
+    });
+    const internalEvents: NodeJS.EventEmitter = contents;
+    internalEvents.on(RUN_DIALOG_EVENT, (info: unknown, reply: unknown) => {
+      this.#dialogBoxPending = false;
+      if (this.#cancelDialogBox) {
+        this.#cancelDialogBox = false;
+        contents.emit(CANCEL_DIALOGS_EVENT);
+        return;
+      }
+      if (this.#acceptedPageAlert(info, reply)) contents.emit(CANCEL_DIALOGS_EVENT);
+    });
+    contents.on("before-mouse-event", (_event, input) => {
+      if (input.type === "mouseDown") this.#notePersonInput();
+    });
+    contents.on("before-input-event", (_event, input) => {
+      if (input.type === "keyDown") this.#notePersonInput();
     });
     contents.on("did-start-navigation", (details) => {
       if (details.isMainFrame) this.#navigationGeneration += 1;
-      this.#targets.clear();
-      this.#lastSnapshot = null;
+      if (details.isMainFrame && !details.isSameDocument) this.#documentGeneration += 1;
+      if (details.isMainFrame) {
+        this.#targets.clear();
+        this.#lastSnapshot = null;
+        return;
+      }
+      if (details.isSameDocument) return;
+      for (const [ref, record] of this.#targets) {
+        if (record.targetId !== undefined) this.#targets.delete(ref);
+      }
     });
-    // Main frame only. The payment frames of the old document go with it.
     contents.on("did-navigate", () => this.#cardScrub.endDocument());
     contents.debugger.on("message", (_event, method, params, sessionId) => {
       if (method === "Target.attachedToTarget" && isRecord(params)) {
         const attachedSessionId = stringValue(params.sessionId) || sessionId || "";
         const targetInfo = recordValue(params.targetInfo);
         const targetId = stringValue(targetInfo?.targetId);
-        // Frames only: the upload attaches its own session to the page itself, which is not a frame.
         if (attachedSessionId && targetId && targetInfo?.type === "iframe") {
           this.#targetSessions.set(targetId, { sessionId: attachedSessionId, url: stringValue(targetInfo?.url) });
         }
       }
+      if (method === "Page.javascriptDialogOpening" && !sessionId && isRecord(params)) this.#dialogOpened(params);
+      if (method === "Page.javascriptDialogClosed" && !sessionId) this.#dialogClosed();
       if (method === "Target.detachedFromTarget" && isRecord(params)) {
-        const detached = stringValue(params.sessionId);
-        for (const [targetId, target] of this.#targetSessions) {
-          if (target.sessionId === detached) this.#targetSessions.delete(targetId);
-        }
+        this.#forgetTargetSession(stringValue(params.sessionId));
       }
     });
-    contents.debugger.on("detach", () => this.#clearDebuggerSessions());
+    contents.debugger.on("detach", () => {
+      this.#clearDebuggerSessions();
+      this.#restoreLocation();
+    });
+  }
+
+  #restoreLocation(): void {
+    if (!this.#location || this.#disposed || this.#closing || this.#contents.isDestroyed()) return;
+    Effect.runFork(this.#leaseEffect(() => Effect.void, false).pipe(Effect.ignore));
+  }
+
+  #forgetTargetSession(sessionId: string): void {
+    for (const [targetId, target] of this.#targetSessions) {
+      if (target.sessionId === sessionId) this.#targetSessions.delete(targetId);
+    }
   }
 
   readonly snapshot = Effect.fn("BrowserCdp.snapshot")(function* (
@@ -654,17 +1030,50 @@ export class BrowserCdpEngine {
   ): Effect.fn.Return<SnapshotReadResult, BrowserOperationError> {
     return yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
-        const navigationGeneration = this.#navigationGeneration;
-        const [metrics, parsed, focus] = yield* Effect.all(
+        let navigationGeneration = this.#navigationGeneration;
+        const documentGeneration = this.#documentGeneration;
+        const collect = () =>
+          Effect.all(
+            [
+              collectBoundedSnapshot(send, this.#snapshotTargets(), context.revision, true),
+              collectFocus(send).pipe(Effect.catch(() => Effect.succeed(null))),
+            ],
+            { concurrency: "unbounded" },
+          );
+        let [metrics, [parsed, focus], challenge, settle] = yield* Effect.all(
           [
             send("Page.getLayoutMetrics"),
-            collectBoundedSnapshot(send, this.#snapshotTargets(), context.revision, true),
-            collectFocus(send).pipe(Effect.catch(() => Effect.succeed(null))),
+            collect(),
+            detectChallenge(this.#contents, send, [...this.#targetSessions.keys()]),
+            probeSettle(send),
           ],
           { concurrency: "unbounded" },
         );
+        const busyWait = settle?.busy === true && this.#settleTimedOutDocument !== documentGeneration;
+        const emptyWait =
+          settle !== null &&
+          !settle.busy &&
+          (parsed.elements.length === 0 || parsed.fallback) &&
+          settle.emptyWaitMs > 0 &&
+          settle.document !== this.#emptyWaitedDocument;
+        const settleBudget = Math.min(
+          busyWait ? SETTLE_BUSY_WAIT_MS : (settle?.emptyWaitMs ?? 0),
+          context.deadline - Date.now() - SETTLE_RESERVE_MS,
+        );
+        if (
+          challenge === null &&
+          (busyWait || emptyWait) &&
+          settleBudget > 0 &&
+          navigationGeneration === this.#navigationGeneration
+        ) {
+          if (emptyWait && settle !== null) this.#emptyWaitedDocument = settle.document;
+          const settled = yield* waitForSettle(send, emptyWait, settleBudget);
+          if (!settled && busyWait) this.#settleTimedOutDocument = documentGeneration;
+          if (documentGeneration === this.#documentGeneration) navigationGeneration = this.#navigationGeneration;
+          if (navigationGeneration === this.#navigationGeneration) [parsed, focus] = yield* collect();
+        }
         if (navigationGeneration !== this.#navigationGeneration) {
-          return yield* browserFailure(new Error("Page navigated during the browser snapshot. Take a fresh snapshot."));
+          return yield* browserFailure(new Error(SNAPSHOT_NAVIGATED_MESSAGE));
         }
         const viewport = readViewport(metrics, context.environment);
         const snapshot: BrowserSnapshot = {
@@ -685,17 +1094,36 @@ export class BrowserCdpEngine {
         const retainedRefs = new Set(snapshot.elements.map((element) => element.ref));
         this.#targets = new Map([...parsed.targets].filter(([ref]) => retainedRefs.has(ref)));
         this.#lastSnapshot = snapshot;
-        const lowCoverage = parsed.elements.length < 3 && parsed.text.length > 200;
+        const emptyPage =
+          parsed.elements.length === 0 &&
+          !parsed.text &&
+          parsed.hasRoot &&
+          !snapshot.loading &&
+          /^https?:/u.test(snapshot.url);
+        const lowCoverage = (parsed.elements.length < 3 && parsed.text.length > 200) || emptyPage;
         const recommendImage = parsed.hasVisualSurface || parsed.hasFrame || lowCoverage;
         const imageReason = parsed.hasVisualSurface
           ? "canvas-or-video"
           : parsed.hasFrame
             ? "iframe"
             : "low-semantic-coverage";
-        // The kept references compare the page with the unscrubbed elements.
-        return { snapshot: this.#cardScrub.snapshot(snapshot), recommendImage, imageReason };
+        return { snapshot: this.#cardScrub.snapshot(snapshot), recommendImage, imageReason, challenge };
       }),
     );
+  });
+
+  readonly pageStatus = Effect.fn("BrowserCdp.pageStatus")(function* (
+    this: BrowserCdpEngine,
+  ): Effect.fn.Return<BrowserPageStatus, BrowserOperationError> {
+    const focus = yield* this.#leaseEffect((send) => collectFocus(send)).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (this.#closing || this.#contents.isDestroyed())
+      return yield* browserFailure(new Error("Browser tab was closed."));
+    return {
+      title: this.#cardScrub.text(this.#contents.getTitle().slice(0, 500)),
+      url: this.#cardScrub.text(this.#contents.getURL()),
+      loading: this.#contents.isLoading(),
+      focus: focus && { ...focus, name: this.#cardScrub.text(focus.name) },
+    };
   });
 
   readonly click = Effect.fn("BrowserCdp.click")(function* (
@@ -711,14 +1139,33 @@ export class BrowserCdpEngine {
   ): Effect.fn.Return<void, BrowserOperationError> {
     yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
-        const point = yield* this.#targetPointEffect(send, target, true, true, deadline);
-        const { sessionId, ...coordinates } = point;
+        const resolved = yield* this.#resolveTargetEffect(send, target, deadline);
+        const element = resolved.backendNodeId;
         const button = options.button ?? "left";
         const totalClicks = options.clickCount ?? 1;
         const modifiers = modifierMask(options.modifiers ?? []);
-        yield* browserSync(() => assertBeforeDeadline(deadline));
-        onDispatch?.();
-        yield* dispatchMouseClick(send, coordinates, button, totalClicks, modifiers, sessionId);
+        const contextId = element
+          ? yield* this.#nodeFrameContextId(send, element, resolved.sessionId).pipe(
+              Effect.catch(() => Effect.succeed(undefined)),
+            )
+          : undefined;
+        for (let attempt = 1; ; attempt += 1) {
+          yield* browserSync(() => assertBeforeDeadline(deadline));
+          const point = element
+            ? yield* this.#elementPointEffect(send, element, true, resolved.sessionId)
+            : { x: resolved.x, y: resolved.y };
+          const { sessionId, ...coordinates } = point;
+          yield* browserSync(() => assertBeforeDeadline(deadline));
+          if (attempt === 1) onDispatch?.();
+          const from = this.#pointerIn(sessionId);
+          this.#pointer = { point: coordinates, sessionId };
+          const press = dispatchMouseClick(send, coordinates, button, totalClicks, modifiers, sessionId, from);
+          if (!element) return yield* press;
+          const missed = yield* guardedPress(send, element, contextId, sessionId, press);
+          if (missed === undefined) return;
+          if (attempt >= CLICK_PRESS_ATTEMPTS)
+            return yield* browserFailure(new Error(sourceText("error.backend.browserClickMoved", { element: missed })));
+        }
       }),
     );
   });
@@ -735,7 +1182,9 @@ export class BrowserCdpEngine {
         const { sessionId, ...coordinates } = point;
         yield* browserSync(() => assertBeforeDeadline(deadline));
         onDispatch?.();
-        yield* send("Input.dispatchMouseEvent", { type: "mouseMoved", ...coordinates }, sessionId);
+        const from = this.#pointerIn(sessionId);
+        this.#pointer = { point: coordinates, sessionId };
+        yield* dispatchPointerMove(send, from, coordinates, 0, sessionId);
       }),
     );
   });
@@ -754,6 +1203,29 @@ export class BrowserCdpEngine {
       Effect.gen({ self: this }, function* () {
         const resolved = yield* this.#resolveTargetEffect(send, target, deadline);
         if (!resolved.backendNodeId) return yield* browserFailure(new Error("Typing requires an element target."));
+        const chain = yield* this.#focusChain(send, resolved.backendNodeId, resolved.sessionId);
+        const checkFocus = (
+          key:
+            | "error.backend.browserTypingFocusMoved"
+            | "error.backend.browserTypingFocusMovedWhileTyping"
+            | "error.backend.browserTypingSubmitSkipped",
+        ) =>
+          Effect.forEach(
+            chain,
+            (link) =>
+              Effect.gen({ self: this }, function* () {
+                const focused = yield* this.#callOnNode(
+                  send,
+                  link.backendNodeId,
+                  HOLDS_FOCUS_FUNCTION,
+                  [],
+                  link.sessionId,
+                  link.contextId,
+                ).pipe(Effect.catch(() => Effect.succeed(false)));
+                if (focused !== true) return yield* browserFailure(new Error(sourceText(key)));
+              }),
+            { discard: true },
+          );
         yield* browserSync(() => assertBeforeDeadline(deadline));
         onDispatch?.();
         yield* send("DOM.focus", { backendNodeId: resolved.backendNodeId }, resolved.sessionId);
@@ -762,6 +1234,7 @@ export class BrowserCdpEngine {
           resolved.backendNodeId,
           `function(mode) {
           if (!('value' in this) && !this.isContentEditable) throw new Error('Target does not accept text.');
+          ${COUNT_TYPED_KEYS}
           if (mode === 'replace') {
             if ('select' in this && typeof this.select === 'function') this.select();
             else {
@@ -783,22 +1256,56 @@ export class BrowserCdpEngine {
           [mode],
           resolved.sessionId,
         );
-        if (useEndKey === true) yield* dispatchShortcut(send, "End", resolved.sessionId);
+        if (useEndKey === true) {
+          yield* checkFocus("error.backend.browserTypingFocusMoved");
+          yield* dispatchShortcut(send, "End", resolved.sessionId);
+        }
+        yield* checkFocus("error.backend.browserTypingFocusMoved");
         yield* browserSync(() => assertBeforeDeadline(deadline));
-        yield* send("Input.insertText", { text }, resolved.sessionId);
-        // Submitting is part of typing rather than a second action, because it has to reach the node
-        // this lease already resolved. Re-resolving a snapshot ref here would fingerprint the element
-        // against its pre-typing text, so a contenteditable would fail with "The target changed after
-        // the snapshot" and `submit: true` would insert the text without ever submitting it.
-        if (options.submit === true) {
+        const keyArrived = this.#callOnNode(
+          send,
+          resolved.backendNodeId,
+          TYPED_KEY_ARRIVED_FUNCTION,
+          [useEndKey === true ? 2 : 1],
+          resolved.sessionId,
+        ).pipe(
+          Effect.map((arrived) => arrived !== false),
+          Effect.catch(() => Effect.succeed(true)),
+        );
+        const multiline = /[\n\r]/.test(text);
+        const pasted =
+          multiline &&
+          (yield* this.#callOnNode(send, resolved.backendNodeId, PASTE_TEXT_FUNCTION, [text], resolved.sessionId)) ===
+            true;
+        if (multiline && !pasted) {
+          yield* checkFocus("error.backend.browserTypingFocusMoved");
           yield* browserSync(() => assertBeforeDeadline(deadline));
+        }
+        if (!pasted)
+          yield* dispatchText(send, text, resolved.sessionId, {
+            keyArrived,
+            saveText: this.#callOnNode(
+              send,
+              resolved.backendNodeId,
+              SAVE_TYPED_TEXT_FUNCTION,
+              [],
+              resolved.sessionId,
+            ).pipe(Effect.asVoid),
+            beforeNext: (typed, total) =>
+              browserSync(() => assertTypingProgressBeforeDeadline(deadline, typed, total)).pipe(
+                Effect.andThen(checkFocus("error.backend.browserTypingFocusMovedWhileTyping")),
+              ),
+          });
+        if (options.submit === true) {
+          yield* checkFocus("error.backend.browserTypingSubmitSkipped");
+          const total = [...text].length;
+          yield* browserSync(() => assertTypingProgressBeforeDeadline(deadline, total, total));
           yield* dispatchShortcut(send, "Enter", resolved.sessionId);
         }
       }),
     );
   });
 
-  /** One lease retains all exact field handles until the last native input and cleanup complete. */
   readonly fillFields = Effect.fn("BrowserCdp.fillFields")(function* (
     this: BrowserCdpEngine,
     revision: number,
@@ -848,14 +1355,12 @@ export class BrowserCdpEngine {
               return value;
             });
           yield* Effect.gen({ self: this }, function* () {
-            // No focus or input occurs until every field passes this preflight.
             for (const [index, field] of fields.entries()) {
               progress.failedIndex = index;
               yield* checkDocument();
               const record = this.#targets.get(field.ref);
               if (!record || record.targetId) return yield* fillFieldsFailure("invalid_target");
               const target: BrowserTarget = { kind: "ref", ref: field.ref, revision };
-              // A hidden or changed ref fails here before any input. Report a fixed reason code.
               const resolved = yield* this.#resolveElementEffect(send, target, deadline).pipe(
                 Effect.catch(() =>
                   Effect.fail(fillFieldsFailure(Date.now() >= deadline ? "deadline" : "invalid_target")),
@@ -871,7 +1376,6 @@ export class BrowserCdpEngine {
               const fingerprint = yield* state(objectId, null).pipe(
                 Effect.catch(() => Effect.fail(fillFieldsFailure("invalid_target"))),
               );
-              // verify() requires the same value at dispatch, so this is the value that input replaces.
               const preflightEmpty = JSON.parse(fingerprint)[1] === "";
               const verify = () =>
                 Effect.gen({ self: this }, function* () {
@@ -896,8 +1400,6 @@ export class BrowserCdpEngine {
                 replace: (onDispatch) =>
                   Effect.gen({ self: this }, function* () {
                     yield* send("DOM.focus", { backendNodeId: resolved.backendNodeId });
-                    // Focus handlers can replace a node or change its policy. Recheck the retained
-                    // object and its selection, rather than searching for a replacement target.
                     yield* state(objectId, fingerprint, true);
                     yield* verify();
                     yield* state(objectId, fingerprint, false, null, true);
@@ -907,12 +1409,7 @@ export class BrowserCdpEngine {
                     yield* Effect.gen({ self: this }, function* () {
                       onDispatch();
                       if (field.text.length > 0) yield* send("Input.insertText", { text: field.text });
-                      // An empty field needs no input. A Backspace there still runs page key handlers.
                       else if (!preflightEmpty) yield* dispatchShortcut(send, "Backspace");
-                      // An already dispatched command must drain before its queue slot can end.
-                      // Acknowledgment alone does not prove which field kept the text.
-                      // Closing or takeover can start inside the input acknowledgment callback.
-                      // Do not send a new confirmation command to that withdrawn tab.
                       yield* browserSync(checkPolicy);
                       if (generation !== this.#navigationGeneration)
                         return yield* fillFieldsFailure("document_changed");
@@ -939,13 +1436,6 @@ export class BrowserCdpEngine {
     );
   });
 
-  // An application that draws its own surface -- a spreadsheet grid on a canvas, a code editor, a
-  // map -- has no element to focus and no value to set: it reads the keystrokes the page already
-  // has focus for. So this path sends the key events a person produces rather than an insertion
-  // into a node, and keeps tab and newline as the keys that move between a grid's columns and rows
-  // instead of inserting them as characters. Selection has no meaning without a node, so `mode` is
-  // rejected at the tool boundary rather than silently ignored here.
-
   readonly #typeFocusedEffect = Effect.fn("BrowserCdp.typeFocused")(function* (
     this: BrowserCdpEngine,
     text: string,
@@ -960,9 +1450,6 @@ export class BrowserCdpEngine {
         onDispatch?.();
         let sent = 0;
         for (const character of characters) {
-          // Each keystroke is its own event, so a deadline reached part way through leaves what the
-          // page already took. Reporting only that the action timed out would let a caller repeat a
-          // send that half happened, which in a spreadsheet writes the data twice.
           yield* browserSync(() => assertTypingProgressBeforeDeadline(deadline, sent, characters.length));
           if (character === "\n") yield* dispatchShortcut(send, "Enter");
           else if (character === "\t") yield* dispatchShortcut(send, "Tab");
@@ -998,6 +1485,7 @@ export class BrowserCdpEngine {
             yield* send("DOM.focus", { backendNodeId: resolved.backendNodeId }, sessionId);
           }
         }
+        yield* waitForFrame(send, sessionId, deadline, NEW_PAGE_FRAME_SCRIPT);
         yield* browserSync(() => assertBeforeDeadline(deadline));
         onDispatch?.();
         yield* dispatchShortcut(send, key, sessionId);
@@ -1101,6 +1589,7 @@ export class BrowserCdpEngine {
           const desiredInitial = Array.from(desiredLabel)[0]?.toLocaleLowerCase() || '';
           const typeaheadCycleIndices = desiredInitial === '' ? [] : enabledIndices.filter(index =>
             (this.options[index].label || this.options[index].text).toLocaleLowerCase().startsWith(desiredInitial));
+          const box = this.getBoundingClientRect();
           return {
             multiple: this.multiple,
             desiredIndices: this.multiple ? uniqueDesiredIndices : uniqueDesiredIndices.slice(0, 1),
@@ -1108,6 +1597,8 @@ export class BrowserCdpEngine {
             selectedIndex: this.selectedIndex,
             typeaheadCycleIndices,
             enabledIndices,
+            labels: Array.from(this.options, option => option.label || option.text),
+            center: { x: box.left + box.width / 2, y: box.top + box.height / 2 },
           };
         }`,
           [values],
@@ -1126,6 +1617,7 @@ export class BrowserCdpEngine {
         yield* browserSync(() => assertBeforeDeadline(deadline));
         onDispatch?.();
         yield* send("DOM.focus", { backendNodeId: resolved.backendNodeId }, resolved.sessionId);
+        let selectNodeId = resolved.backendNodeId;
         if (!plan.multiple) {
           const cycleIndices = Array.isArray(plan.typeaheadCycleIndices)
             ? plan.typeaheadCycleIndices.filter(isNumber)
@@ -1136,20 +1628,12 @@ export class BrowserCdpEngine {
           const selectedIndex = plan.selectedIndex;
           const targetRank = enabledIndices.indexOf(firstDesiredIndex);
           if (firstDesiredIndex !== selectedIndex && cycleIndices.length > 0) {
-            const firstCycleRank = cycleIndices.findIndex((index) => index > selectedIndex);
-            const startCycleRank = firstCycleRank < 0 ? 0 : firstCycleRank;
             const targetCycleRank = cycleIndices.indexOf(firstDesiredIndex);
             if (targetCycleRank < 0) {
               return yield* browserFailure(new Error("Select target returned an invalid typeahead navigation plan."));
             }
-            const steps = ((targetCycleRank - startCycleRank + cycleIndices.length) % cycleIndices.length) + 1;
             const initial = Array.from(plan.desiredLabel)[0];
             if (!initial) return yield* browserFailure(new Error("Select target returned an empty typeahead key."));
-            // Chromium keeps a typeahead buffer per select for about a second, so a second
-            // `select_option` inside that window appends to the characters the first one typed: `a`
-            // after `b` searches for `ba`, matches nothing, and leaves the selection where it was.
-            // A focus round-trip clears the buffer. Waiting the timer out is the only alternative and
-            // costs a second on every call.
             yield* this.#callOnNode(
               send,
               resolved.backendNodeId,
@@ -1158,8 +1642,34 @@ export class BrowserCdpEngine {
               resolved.sessionId,
             );
             yield* send("DOM.focus", { backendNodeId: resolved.backendNodeId }, resolved.sessionId);
-            for (let index = 0; index < steps; index++) {
+            const labels = Array.isArray(plan.labels) ? plan.labels.filter(isString) : [];
+            const center = recordValue(plan.center);
+            let presses = 0;
+            for (let reads = 0; reads <= 2 * cycleIndices.length + 1; reads++) {
+              const state = yield* this.#callOnNode(
+                send,
+                selectNodeId,
+                "function() { return { connected: this.isConnected, selectedIndex: this.selectedIndex }; }",
+                [],
+                resolved.sessionId,
+              );
+              if (recordValue(state)?.connected !== true) {
+                const replacement = yield* this.#replacementSelectEffect(
+                  send,
+                  labels,
+                  numberValue(center?.x),
+                  numberValue(center?.y),
+                  resolved.sessionId,
+                );
+                if (replacement === null) break;
+                selectNodeId = replacement;
+                yield* send("DOM.focus", { backendNodeId: selectNodeId }, resolved.sessionId);
+                continue;
+              }
+              if (recordValue(state)?.selectedIndex === firstDesiredIndex || presses === cycleIndices.length) break;
+              yield* browserSync(() => assertBeforeDeadline(deadline));
               yield* dispatchTextKey(send, initial, resolved.sessionId);
+              presses++;
             }
           } else if (firstDesiredIndex !== selectedIndex) {
             yield* dispatchShortcut(send, "Home", resolved.sessionId);
@@ -1193,7 +1703,7 @@ export class BrowserCdpEngine {
         }
         const selected = yield* this.#callOnNode(
           send,
-          resolved.backendNodeId,
+          selectNodeId,
           "function() { return Array.from(this.options, (option, index) => option.selected ? index : -1).filter(index => index >= 0); }",
           [],
           resolved.sessionId,
@@ -1203,10 +1713,6 @@ export class BrowserCdpEngine {
           selectedIndices.length !== desiredIndices.length ||
           selectedIndices.some((index, position) => index !== desiredIndices[position])
         ) {
-          // An option with no label has nothing to type towards, and on macOS typeahead is the only
-          // keyboard strategy a closed select honours -- ArrowDown opens the native popup instead of
-          // moving the selection, and no CDP key event reaches that popup. Say so, because the indices
-          // alone leave the caller with nothing to act on.
           const unreachable =
             !plan.multiple && plan.desiredLabel === ""
               ? " An option with no label can only be reached by keyboard where a closed select honours arrow keys, which macOS does not."
@@ -1358,10 +1864,8 @@ export class BrowserCdpEngine {
           Effect.catch((operationFailure) =>
             Effect.gen({ self: this }, function* () {
               const error = operationFailure.cause;
-              // The listener and the drag intercept would otherwise outlive a drag that never started.
               stopWaitingForIntercept();
               yield* send("Input.setInterceptDrags", { enabled: false }, sessionId).pipe(Effect.ignore);
-              // The press can reach the page even when its reply fails, and a held button breaks later input.
               if (pressSent) {
                 yield* send(
                   "Input.dispatchMouseEvent",
@@ -1402,10 +1906,12 @@ export class BrowserCdpEngine {
             );
           }
           const dragData = yield* Deferred.await(interceptedDragData);
-          if (!dragData) return yield* browserFailure(new Error("The source did not start a native drag operation."));
-          yield* send("Input.dispatchDragEvent", { type: "dragEnter", x: to.x, y: to.y, data: dragData }, sessionId);
-          yield* send("Input.dispatchDragEvent", { type: "dragOver", x: to.x, y: to.y, data: dragData }, sessionId);
-          yield* send("Input.dispatchDragEvent", { type: "drop", x: to.x, y: to.y, data: dragData }, sessionId);
+          if (dragData) {
+            yield* send("Input.dispatchDragEvent", { type: "dragEnter", x: to.x, y: to.y, data: dragData }, sessionId);
+            yield* send("Input.dispatchDragEvent", { type: "dragOver", x: to.x, y: to.y, data: dragData }, sessionId);
+            yield* waitForFrame(send, sessionId, deadline);
+            yield* send("Input.dispatchDragEvent", { type: "drop", x: to.x, y: to.y, data: dragData }, sessionId);
+          }
           yield* send(
             "Input.dispatchMouseEvent",
             { type: "mouseReleased", x: to.x, y: to.y, button: "left", clickCount: 1 },
@@ -1468,7 +1974,6 @@ export class BrowserCdpEngine {
         const isFileInput = yield* this.#callOnNode(
           send,
           resolved.backendNodeId,
-          // `instanceof` fails for an input in a same-process iframe, which has its own `HTMLInputElement`.
           "function() { return this.localName === 'input' && this.type === 'file'; }",
           [],
           resolved.sessionId,
@@ -1479,6 +1984,7 @@ export class BrowserCdpEngine {
           return assignment;
         }
         onDispatch?.();
+        yield* this.#clearFileInputEffect(send, resolved.backendNodeId, resolved.sessionId);
         yield* send(
           "DOM.setFileInputFiles",
           { backendNodeId: resolved.backendNodeId, files: paths },
@@ -1489,11 +1995,6 @@ export class BrowserCdpEngine {
     );
   });
 
-  /**
-   * Pages such as GitHub's comment box make their file input only when a button is clicked, so there
-   * is no input to target. Click the target with the chooser intercepted and set the files on the input
-   * that opened it. Interception is on only for this click: a person's own clicks keep the dialog.
-   */
   readonly #uploadThroughChooserEffect = Effect.fn("BrowserCdp.uploadThroughChooser")(function* (
     this: BrowserCdpEngine,
     send: SendCommand,
@@ -1508,8 +2009,6 @@ export class BrowserCdpEngine {
       true,
       resolved.sessionId,
     );
-    // Interception needs the Page domain, and turning it off again on the root session would also end
-    // the live view's screencast. The root frame's chooser is intercepted on a session of its own.
     const attachOwnSession = Effect.gen(function* () {
       if (sessionId !== undefined) return undefined;
       const info = yield* send("Target.getTargetInfo");
@@ -1538,7 +2037,6 @@ export class BrowserCdpEngine {
                 stopWaitingForChooser();
                 Deferred.doneUnsafe(chooser, Effect.succeed(null));
               },
-              // A page can open a chooser only while the click's user activation lasts, about 5 s.
               Math.min(CHOOSER_WAIT_MS, deadline === undefined ? CHOOSER_WAIT_MS : Math.max(0, deadline - Date.now())),
             );
             stopWaitingForChooser = () => {
@@ -1548,7 +2046,7 @@ export class BrowserCdpEngine {
             debuggerClient.on("message", listener);
             return stopWaitingForChooser;
           });
-          yield* Effect.gen(function* () {
+          yield* Effect.gen({ self: this }, function* () {
             yield* send("Page.enable", {}, chooserSessionId);
             yield* send("Page.setInterceptFileChooserDialog", { enabled: true }, chooserSessionId);
             yield* browserSync(() => assertBeforeDeadline(deadline));
@@ -1564,12 +2062,12 @@ export class BrowserCdpEngine {
             if (!backendNodeId) return yield* browserFailure(new Error("The file chooser has no file input."));
             if (opened.mode === "selectSingle" && paths.length > 1)
               return yield* browserFailure(new Error("The file chooser accepts only one file."));
+            yield* this.#clearFileInputEffect(send, backendNodeId, chooserSessionId);
             yield* send("DOM.setFileInputFiles", { backendNodeId, files: paths }, chooserSessionId);
           }).pipe(
             Effect.ensuring(
               Effect.gen(function* () {
                 stopWaitingForChooser();
-                // Detaching the own session drops its interception and Page domain with it.
                 if (ownSessionId) return;
                 yield* send("Page.setInterceptFileChooserDialog", { enabled: false }, chooserSessionId).pipe(
                   Effect.ignore,
@@ -1582,6 +2080,21 @@ export class BrowserCdpEngine {
       (ownSessionId) =>
         ownSessionId ? send("Target.detachFromTarget", { sessionId: ownSessionId }).pipe(Effect.ignore) : Effect.void,
     );
+  });
+
+  readonly #clearFileInputEffect = Effect.fn("BrowserCdp.clearFileInput")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    backendNodeId: number,
+    sessionId?: string,
+  ): Effect.fn.Return<void> {
+    yield* this.#callOnNode(
+      send,
+      backendNodeId,
+      "function() { this.files = new DataTransfer().files; }",
+      [],
+      sessionId,
+    ).pipe(Effect.ignore);
   });
 
   readonly #identifyUploadTargetEffect = Effect.fn("BrowserCdp.identifyUploadTarget")(function* (
@@ -1634,10 +2147,6 @@ export class BrowserCdpEngine {
             if (isString(value)) ids.add(value);
           }
         }
-        // A scan that hit the node budget proves nothing about the documents it never reached, and the
-        // caller frees the staged files of every id missing from this set. So an unvisited document is
-        // presumed open: keeping a staging directory until the tab closes costs a temp directory, while
-        // freeing one whose input is still live hands the page a path that no longer exists.
         if (!complete) return new Set(this.#uploadDocumentIds);
         for (const documentId of this.#uploadDocumentIds) {
           if (!ids.has(documentId)) this.#uploadDocumentIds.delete(documentId);
@@ -1656,21 +2165,292 @@ export class BrowserCdpEngine {
     this.#lastSnapshot = null;
   }
 
-  /** `value` without the card values that `fillCard` typed in this tab, for a title or a URL. */
   scrubText(value: string): string {
     return this.#cardScrub.text(value);
   }
 
-  /** A target or a wait that names a typed card value would tell the agent whether the page holds it. */
+  forContents(contents: WebContents): BrowserCdpEngine {
+    return new BrowserCdpEngine(contents, this.#cardScrub);
+  }
+
   #namesCardValue(...values: Array<string | undefined>): boolean {
     return values.some((value) => value !== undefined && this.#cardScrub.reveals(value));
   }
 
+  watchDialogs(owner: BrowserDialogOwner): { opened: Effect.Effect<BrowserDialog>; end: () => void } {
+    const watch: DialogWatch = { owner, opened: Deferred.makeUnsafe<BrowserDialog>() };
+    this.#dialogWatches.add(watch);
+    return {
+      opened: Deferred.await(watch.opened),
+      end: () => {
+        if (!this.#dialogWatches.delete(watch)) return;
+        this.#signalDialogChange();
+        this.#releaseIdleDebugger();
+      },
+    };
+  }
+
+  readonly observeDialogs = Effect.fn("BrowserCdp.observeDialogs")(function* (this: BrowserCdpEngine) {
+    yield* this.#leaseEffect(() => Effect.void, false);
+  });
+
+  get dialog(): BrowserDialog | undefined {
+    if (!this.#dialog) return undefined;
+    const { owner: _owner, ...dialog } = this.#dialog;
+    return dialog;
+  }
+
+  dialogOwnedBy(owner: BrowserDialogOwner): boolean {
+    const dialog = this.#dialog;
+    return dialog?.agent === true && dialog.owner?.threadId === owner.threadId && dialog.owner.turnId === owner.turnId;
+  }
+
+  readonly nextDialog = Effect.fn("BrowserCdp.nextDialog")(function* (
+    this: BrowserCdpEngine,
+  ): Effect.fn.Return<BrowserDialog | undefined> {
+    while (true) {
+      const dialog = this.dialog;
+      if (dialog || this.#dialogWatches.size === 0) return dialog;
+      yield* Deferred.await(this.#dialogChanged);
+    }
+  });
+
+  readonly answerDialog = Effect.fn("BrowserCdp.answerDialog")(function* (
+    this: BrowserCdpEngine,
+    id: string,
+    accept: boolean,
+    owner: BrowserDialogOwner,
+  ): Effect.fn.Return<void, BrowserOperationError> {
+    if (this.#dialog?.id !== id) return yield* browserFailure(new Error(DIALOG_CLOSED_ERROR));
+    if (!this.dialogOwnedBy(owner)) return yield* browserFailure(new Error(DIALOG_FOR_PERSON_ERROR));
+    yield* this.#sendDialogAnswer(id, accept);
+  });
+
+  readonly answerPersonDialog = Effect.fn("BrowserCdp.answerPersonDialog")(function* (
+    this: BrowserCdpEngine,
+    id: string,
+    accept: boolean,
+  ): Effect.fn.Return<void, BrowserOperationError> {
+    if (this.#dialog?.id !== id) return yield* browserFailure(new Error(DIALOG_CLOSED_ERROR));
+    yield* this.#sendDialogAnswer(id, accept);
+  });
+
+  onDialogChange(listener: () => void): () => void {
+    this.#dialogListeners.add(listener);
+    return () => this.#dialogListeners.delete(listener);
+  }
+
+  readonly #sendDialogAnswer = Effect.fn("BrowserCdp.sendDialogAnswer")(function* (
+    this: BrowserCdpEngine,
+    id: string,
+    accept: boolean,
+  ): Effect.fn.Return<void, BrowserOperationError> {
+    const answered = yield* browserCall(() =>
+      this.#contents.debugger.sendCommand("Page.handleJavaScriptDialog", { accept }).then(() => {
+        this.#contents.emit(CANCEL_DIALOGS_EVENT);
+      }),
+    ).pipe(
+      Effect.as(true),
+      Effect.catch(() => Effect.succeed(false)),
+    );
+    if (this.#dialog?.id === id) {
+      this.#dialog = undefined;
+      this.#signalDialogChange();
+    }
+    if (!answered) return yield* browserFailure(new Error(DIALOG_CLOSED_ERROR));
+  });
+
+  handOffDialogs(threadId?: string, turnId?: string): void {
+    const matches = (owner: BrowserDialogOwner) =>
+      (threadId === undefined || owner.threadId === threadId) && (turnId === undefined || owner.turnId === turnId);
+    let changed = false;
+    for (const watch of this.#dialogWatches)
+      if (matches(watch.owner)) changed = this.#dialogWatches.delete(watch) || changed;
+    if (this.#dialog?.owner && matches(this.#dialog.owner)) {
+      this.#dialog = { ...this.#dialog, agent: false, owner: undefined };
+      changed = true;
+    }
+    if (!changed) return;
+    this.#signalDialogChange();
+    this.#releaseIdleDebugger();
+  }
+
+  acceptPageAlerts(accepts: (message: string) => boolean): void {
+    this.#acceptsPageAlert = accepts;
+  }
+
+  #notePersonInput(): void {
+    if (this.#activeLeases === 0) this.#personInputAt = Date.now();
+  }
+
+  notePersonViewInput(): void {
+    this.#personInputAt = Date.now();
+  }
+
+  #acceptedPageAlert(info: unknown, reply: unknown): boolean {
+    if (!this.#acceptsPageAlert || this.#dialogsReleased || this.#dialogWatches.size > 0 || this.#dialog?.agent)
+      return false;
+    if (Date.now() - this.#personInputAt < PERSON_ACTIVATION_MS) return false;
+    if (!isRecord(info) || info.dialogType !== "alert" || typeof reply !== "function") return false;
+    const message = redactText(this.#cardScrub.text(stringValue(info.messageText))).slice(0, DIALOG_MESSAGE_LIMIT);
+    if (!this.#acceptsPageAlert(message)) return false;
+    reply(true, "");
+    return true;
+  }
+
+  releaseDialogs(): void {
+    this.#dialogsReleased = true;
+    this.#dialogWatches.clear();
+    this.#signalDialogChange();
+    if (this.#dialog) this.#detachOwnedDebugger();
+  }
+
+  #dialogOpened(params: DynamicRecord): void {
+    const type = stringValue(params.type);
+    if (type !== "alert" && type !== "confirm") return;
+    if (this.#dialogsReleased) {
+      this.#dialogBoxPending = true;
+      this.#detachOwnedDebugger();
+      return;
+    }
+    const watch = [...this.#dialogWatches].at(-1);
+    const agent = watch !== undefined && this.#ownsDebugger && this.#contents.listenerCount(CANCEL_DIALOGS_EVENT) > 0;
+    const dialog: BrowserDialog = {
+      id: randomUUID(),
+      type,
+      message: redactText(this.#cardScrub.text(stringValue(params.message))).slice(0, DIALOG_MESSAGE_LIMIT),
+      agent,
+    };
+    this.#dialog = { ...dialog, owner: agent ? watch.owner : undefined };
+    this.#dialogBoxPending = true;
+    for (const current of this.#dialogWatches) Deferred.doneUnsafe(current.opened, Effect.succeed(dialog));
+    this.#signalDialogChange();
+  }
+
+  #dialogClosed(): void {
+    if (!this.#dialog) return;
+    this.#dialog = undefined;
+    this.#signalDialogChange();
+    this.#releaseIdleDebugger();
+  }
+
+  #releaseIdleDebugger(): void {
+    if (!this.#debuggerIdle() || this.#idleDetach) return;
+    this.#idleDetach = setImmediate(() => {
+      this.#idleDetach = undefined;
+      if (this.#debuggerIdle()) this.#detachOwnedDebugger();
+    });
+  }
+
+  #debuggerIdle(): boolean {
+    return (
+      this.#activeLeases === 0 &&
+      !this.#retainDebugger &&
+      !this.#location &&
+      !this.#dialog &&
+      this.#dialogWatches.size === 0
+    );
+  }
+
+  #signalDialogChange(): void {
+    const changed = this.#dialogChanged;
+    this.#dialogChanged = Deferred.makeUnsafe<void>();
+    Deferred.doneUnsafe(changed, Effect.void);
+    for (const listener of [...this.#dialogListeners]) listener();
+  }
+
   cancelPendingCommands(): boolean {
-    if (!this.#ownsDebugger) return false;
+    if (!this.#ownsDebugger || this.#dialog) return false;
     this.#detachOwnedDebugger();
     return true;
   }
+
+  readonly pageAnswers = Effect.fn("BrowserCdp.pageAnswers")(function* (
+    this: BrowserCdpEngine,
+  ): Effect.fn.Return<boolean, BrowserOperationError> {
+    if (this.#disposed || this.#closing || this.#frozen || this.#dialog) return true;
+    if (this.#contents.isDestroyed() || this.#contents.isCrashed()) return true;
+    const pageDebugger = this.#contents.debugger;
+    this.#activeLeases += 1;
+    return yield* Effect.gen({ self: this }, function* () {
+      while (!this.#contents.isDestroyed()) {
+        if (!pageDebugger.isAttached()) {
+          yield* browserSync(() => pageDebugger.attach("1.3"));
+          this.#ownsDebugger = true;
+        }
+        const reply = yield* Effect.exit(
+          browserCall(() => pageDebugger.sendCommand("Runtime.evaluate", { expression: "0" })),
+        );
+        if (Exit.isSuccess(reply)) return;
+        yield* Effect.sleep(PAGE_ANSWER_RETRY_MS);
+      }
+    }).pipe(
+      Effect.timeoutOption(PAGE_ANSWER_WAIT_MS),
+      Effect.map(Option.isSome),
+      Effect.ensuring(
+        Effect.sync(() => {
+          this.#activeLeases -= 1;
+          this.#releaseIdleDebugger();
+        }),
+      ),
+    );
+  });
+
+  readonly setIdleFocus = Effect.fn("BrowserCdp.setIdleFocus")(function* (
+    this: BrowserCdpEngine,
+    enabled: boolean,
+  ): Effect.fn.Return<void, BrowserOperationError> {
+    this.#idleFocusOff = !enabled;
+    if (!this.#mayEmulateIdleFocus()) return;
+    yield* browserCall(() => this.#contents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled }));
+  });
+
+  get frozen(): boolean {
+    return this.#frozen;
+  }
+
+  readonly setFrozen = Effect.fn("BrowserCdp.setFrozen")(function* (
+    this: BrowserCdpEngine,
+    frozen: boolean,
+  ): Effect.fn.Return<void, BrowserOperationError> {
+    if ((!frozen && !this.#frozen) || this.#disposed || this.#closing || this.#contents.isDestroyed()) return;
+    this.#frozen = frozen;
+    if (!this.#contents.debugger.isAttached()) {
+      yield* browserSync(() => this.#contents.debugger.attach("1.3"));
+      this.#ownsDebugger = true;
+    }
+    yield* browserCall(() =>
+      this.#contents.debugger.sendCommand("Page.setWebLifecycleState", { state: frozen ? "frozen" : "active" }),
+    ).pipe(Effect.ensuring(Effect.sync(() => this.#releaseIdleDebugger())));
+  });
+
+  readonly setLocation = Effect.fn("BrowserCdp.setLocation")(function* (
+    this: BrowserCdpEngine,
+    location: BrowserLocation | null,
+  ): Effect.fn.Return<void, BrowserOperationError> {
+    if (location) {
+      const previous = this.#location;
+      this.#location = location;
+      this.#locationApplied = false;
+      yield* this.#leaseEffect(() => Effect.void, false).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            this.#location = previous;
+            this.#locationApplied = false;
+          }),
+        ),
+      );
+      return;
+    }
+    if (!this.#location) return;
+    this.#location = null;
+    this.#locationApplied = false;
+    if (!this.#disposed && !this.#closing && !this.#contents.isDestroyed() && this.#contents.debugger.isAttached())
+      yield* browserCall(() => this.#contents.debugger.sendCommand("Emulation.clearGeolocationOverride")).pipe(
+        Effect.ignore,
+      );
+    this.#releaseIdleDebugger();
+  });
 
   readonly setEnvironment = Effect.fn("BrowserCdp.setEnvironment")(function* (
     this: BrowserCdpEngine,
@@ -1705,7 +2485,7 @@ export class BrowserCdpEngine {
         Effect.gen({ self: this }, function* () {
           const error = operationFailure.cause;
           this.#retainDebugger = previousRetainDebugger;
-          if (!this.#retainDebugger) this.#detachOwnedDebugger();
+          this.#releaseIdleDebugger();
           return yield* browserFailure(error);
         }),
       ),
@@ -1714,15 +2494,17 @@ export class BrowserCdpEngine {
 
   readonly screenshot = Effect.fn("BrowserCdp.screenshot")(function* (
     this: BrowserCdpEngine,
+    target?: BrowserTarget,
+    deadline?: number,
+    cssPixels = false,
   ): Effect.fn.Return<NativeImage, BrowserOperationError> {
     return yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
+        const clip = target ? yield* this.#elementClipEffect(send, target, deadline) : undefined;
         const environment = this.#appliedEnvironment(this.#environment);
         const fill = !environment || environment.viewport.mode === "fill";
-        if (fill) {
-          // Hidden views need a capture surface. Preserve the page's full viewport,
-          // including scrollbars: layoutViewport.clientWidth would shrink it and
-          // can dispose a responsive page's OAuth callback during preview capture.
+        let cssSize: { width: number; height: number } | undefined;
+        if (fill || (cssPixels && !clip)) {
           const contextId = yield* automationContextId(send);
           const result = yield* send("Runtime.evaluate", {
             expression: "({ width: innerWidth, height: innerHeight, scale: devicePixelRatio })",
@@ -1730,15 +2512,25 @@ export class BrowserCdpEngine {
             returnByValue: true,
           });
           const viewport = recordValue(recordValue(result.result)?.value);
-          yield* send("Emulation.setDeviceMetricsOverride", {
-            width: numberValue(viewport?.width),
-            height: numberValue(viewport?.height),
-            deviceScaleFactor: numberValue(viewport?.scale),
-            mobile: false,
-          });
+          cssSize = { width: numberValue(viewport?.width), height: numberValue(viewport?.height) };
+          if (fill) {
+            yield* send("Emulation.setDeviceMetricsOverride", {
+              ...cssSize,
+              deviceScaleFactor: numberValue(viewport?.scale),
+              mobile: false,
+            });
+          }
+        }
+        if (clip) {
+          const zoom = this.#contents.getZoomFactor();
+          cssSize = { width: Math.round(clip.width / zoom), height: Math.round(clip.height / zoom) };
         }
         return yield* Effect.gen({ self: this }, function* () {
-          return yield* browserCall(() => this.#contents.capturePage());
+          const image = yield* browserCall(() => this.#contents.capturePage(clip));
+          if (!cssPixels || !cssSize || cssSize.width < 1 || cssSize.height < 1) return image;
+          const size = image.getSize();
+          if (size.width <= cssSize.width && size.height <= cssSize.height) return image;
+          return image.resize({ ...cssSize, quality: "good" });
         }).pipe(
           Effect.ensuring(
             Effect.gen({ self: this }, function* () {
@@ -1765,7 +2557,6 @@ export class BrowserCdpEngine {
     };
     const ready = Deferred.makeUnsafe<void, BrowserOperationError>();
     const started = () => Deferred.doneUnsafe(ready, Effect.void);
-    // The size goes in before the first lease, which applies it with the rest of the environment.
     const viewport = options.viewport ? { ...options.viewport } : null;
     if (viewport) this.#viewViewports.push(viewport);
     let viewportHeld = viewport !== null;
@@ -1775,8 +2566,14 @@ export class BrowserCdpEngine {
       this.#viewViewports.splice(this.#viewViewports.indexOf(viewport), 1);
       return true;
     };
+    let watchesDialogs = options.watchDialogs === true;
+    if (watchesDialogs) this.#viewDialogWatches += 1;
+    const releaseDialogWatch = () => {
+      if (!watchesDialogs) return;
+      watchesDialogs = false;
+      this.#viewDialogWatches -= 1;
+    };
     let sequence = 0;
-    // The number counts the frames the client is given, not the ones the page drew.
     const pacer = createFramePacer<Omit<BrowserScreencastFrame, "sequence">>((frame) => {
       sequence += 1;
       onFrame({ ...frame, sequence });
@@ -1786,24 +2583,16 @@ export class BrowserCdpEngine {
       const metadata = recordValue(params.metadata);
       const data = stringValue(params.data);
       const frameSessionId = numberValue(params.sessionId);
-      // The page is told it may send the next frame whether or not this one could be read, so a
-      // frame the client cannot use never ends the stream.
-      // The root session is reported as an empty string, which `sendCommand` refuses: sending it
-      // would fail every acknowledgement, and the page stops after the few frames it may hold
-      // unacknowledged.
       void this.#contents.debugger
         .sendCommand("Page.screencastFrameAck", { sessionId: frameSessionId }, sessionId || undefined)
         .catch(() => undefined);
       if (!data) return;
       pacer.offer({
         image: Buffer.from(data, "base64"),
-        // The device size is the CSS viewport the fractional input coordinates are measured against.
         width: Math.max(1, Math.round(numberValue(metadata?.deviceWidth))),
         height: Math.max(1, Math.round(numberValue(metadata?.deviceHeight))),
       });
     };
-    // A stalled agent operation can detach the debugger under the stream, which ends the screencast
-    // without a word. The stream then starts again on a new lease, so the view does not freeze.
     const running = yield* Effect.forkIn(
       Effect.gen({ self: this }, function* () {
         yield* Effect.gen({ self: this }, function* () {
@@ -1827,7 +2616,9 @@ export class BrowserCdpEngine {
                     });
                     live = true;
                     started();
-                    yield* Effect.raceFirst(Deferred.await(stopped), Deferred.await(detached));
+                    const ended = Effect.raceFirst(Deferred.await(stopped), Deferred.await(detached));
+                    const onPageCopy = options.onPageCopy;
+                    yield* onPageCopy ? Effect.raceFirst(ended, pageCopies(send, onPageCopy)) : ended;
                   }).pipe(
                     Effect.ensuring(
                       Effect.gen({ self: this }, function* () {
@@ -1835,8 +2626,6 @@ export class BrowserCdpEngine {
                         this.#contents.debugger.off("detach", onDetach);
                         if (!stopRequested) return;
                         yield* send("Page.stopScreencast").pipe(Effect.ignore);
-                        // The debugger can stay attached for an agent, and the page keeps an
-                        // emulated size until it is told otherwise.
                         if (!releaseViewport()) return;
                         const environment = this.#appliedEnvironment(this.#environment);
                         yield* (
@@ -1855,8 +2644,8 @@ export class BrowserCdpEngine {
           Effect.ensuring(
             Effect.sync(() => {
               pacer.stop();
-              // After a failed stream, the next lease applies the environment without this size.
               releaseViewport();
+              releaseDialogWatch();
             }),
           ),
         );
@@ -1897,8 +2686,6 @@ export class BrowserCdpEngine {
     yield* this.#leaseEffect(
       (send) =>
         Effect.gen({ self: this }, function* () {
-          // The page sees a paste event first, as with a real paste. The text never touches the
-          // host's clipboard.
           if (input.type === "paste") {
             const world = yield* this.#focusedWorld(send);
             const result = yield* send(
@@ -1928,15 +2715,22 @@ export class BrowserCdpEngine {
           }
           if (input.type === "key") {
             if (input.action === "char") {
-              yield* send("Input.dispatchKeyEvent", { type: "char", modifiers: input.modifiers, text: input.text });
+              yield* send("Input.dispatchKeyEvent", {
+                type: "char",
+                modifiers: input.modifiers,
+                key: input.key,
+                code: input.code,
+                text: input.text,
+              });
               return;
             }
-            // A client sends a character event only for a printable key, so Enter's `\r` is added here.
-            // A command modifier gets none, as in `dispatchShortcut`: `Ctrl+Enter` is not a line break.
             const { text, ...keyCodes } = namedKey(input.key);
-            const character = input.action === "down" && (input.modifiers & ~SHIFT_MODIFIER) === 0 ? text : undefined;
-            // A letter has no key code here, so Chromium finds no editing command for Ctrl+A. The
-            // command is named instead, which also reads a Mac client's Cmd+A on a Linux host.
+            const unmodified = (input.modifiers & ~SHIFT_MODIFIER) === 0;
+            const character = input.action === "down" && unmodified ? text : undefined;
+            const printableCode =
+              (unmodified || input.action === "up") && keyCodes.windowsVirtualKeyCode === undefined
+                ? printableKeyCode(input.key, input.code)
+                : undefined;
             const selectAll =
               input.action === "down" &&
               shortcutLetter(input.key, input.code) === "a" &&
@@ -1948,6 +2742,7 @@ export class BrowserCdpEngine {
               key: input.key,
               code: input.code,
               ...keyCodes,
+              ...(printableCode === undefined ? {} : { windowsVirtualKeyCode: printableCode }),
               ...(character === undefined ? {} : { text: character, unmodifiedText: character }),
               ...(selectAll ? { commands: ["selectAll"] } : {}),
             });
@@ -1965,8 +2760,10 @@ export class BrowserCdpEngine {
             return;
           }
           const held = this.#viewButton;
+          this.#pointer = { point: { x: input.x, y: input.y }, sessionId: undefined };
           if (input.action === "down") this.#viewButton = input.button;
           if (input.action === "up") this.#viewButton = null;
+          if (input.action === "down") this.#viewPress = { x: input.x, y: input.y };
           yield* send("Input.dispatchMouseEvent", {
             type: input.action === "move" ? "mouseMoved" : input.action === "down" ? "mousePressed" : "mouseReleased",
             x: input.x,
@@ -1980,18 +2777,22 @@ export class BrowserCdpEngine {
                   : 0,
             clickCount: input.action === "move" ? 0 : input.clickCount,
             modifiers: input.modifiers,
-          });
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                this.#viewPress = null;
+              }),
+            ),
+          );
         }),
-      // A paste or a cut works in the focused frame, which can be a frame in another process.
       input.type === "paste" || input.type === "cut",
     );
   });
 
-  /**
-   * The text a member's copy takes from the page, or null when it is longer than `max`. It goes back
-   * to the member's own clipboard; the host's clipboard belongs to whoever sits at the host, and a
-   * copy must neither read nor replace it.
-   */
+  viewPress(): PointerPoint | null {
+    return this.#viewPress;
+  }
+
   readonly viewportSelectionText = Effect.fn("BrowserCdp.viewportSelectionText")(function* (
     this: BrowserCdpEngine,
     max: number,
@@ -2004,19 +2805,28 @@ export class BrowserCdpEngine {
           { expression: `(${SELECTION_TEXT_SCRIPT})(${max})`, contextId: world.contextId, returnByValue: true },
           world.sessionId,
         );
-        // Null is a selection longer than `max`, which is not sent.
         const value = recordValue(result.result)?.value;
         return value === null ? null : stringValue(value);
       }),
     );
   });
 
-  /**
-   * The automation world of the frame that holds focus. The page's own world cannot reach into a
-   * frame of another origin, so each frame the focus passes through names the next: the focused
-   * `<iframe>` element gives its frame ID, which is a target of its own when the frame runs in
-   * another process. The lease must attach frames, or such a target has no session.
-   */
+  readonly clickTargetAt = Effect.fn("BrowserCdp.clickTargetAt")(function* (
+    this: BrowserCdpEngine,
+    x: number,
+    y: number,
+    inPage: boolean,
+  ) {
+    const read = this.#leaseEffect((send) =>
+      readClickTarget(send, (frameId) => this.#targetSessions.get(frameId)?.sessionId, x, y, inPage),
+    );
+    const target = yield* read.pipe(
+      Effect.timeoutOption(CLICK_READ_TIMEOUT_MS),
+      Effect.catch(() => Effect.succeed(Option.none())),
+    );
+    return Option.getOrNull(target);
+  });
+
   readonly #focusedWorld = Effect.fn("BrowserCdp.focusedWorld")(function* (this: BrowserCdpEngine, send: SendCommand) {
     let sessionId: string | undefined;
     let contextId = yield* automationContextId(send);
@@ -2043,12 +2853,124 @@ export class BrowserCdpEngine {
     return { contextId, sessionId };
   });
 
-  /**
-   * Forgets the button a live view held. A view that closes during a drag sends no release, and the
-   * next view's first move would otherwise drag. That move names no button, so the page ends its drag.
-   */
+  readonly #nodeFrameWorld = Effect.fn("BrowserCdp.nodeFrameWorld")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    backendNodeId: number,
+    sessionId: string | undefined,
+    frames: string[],
+  ) {
+    for (const frameId of frames) {
+      const contextId = yield* frameAutomationContextId(send, frameId, sessionId).pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      if (contextId === undefined) continue;
+      const own = yield* this.#callOnNode(
+        send,
+        backendNodeId,
+        "function() { return this.ownerDocument === document; }",
+        [],
+        sessionId,
+        contextId,
+      ).pipe(Effect.catch(() => Effect.succeed(false)));
+      if (own === true) return { frameId, contextId };
+    }
+    return undefined;
+  });
+
+  readonly #hiddenPasswordOf = Effect.fn("BrowserCdp.hiddenPasswordOf")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    node: { backendNodeId: number; sessionId: string | undefined; contextId: number },
+  ) {
+    const resolved = yield* send(
+      "DOM.resolveNode",
+      { backendNodeId: node.backendNodeId, executionContextId: node.contextId },
+      node.sessionId,
+    );
+    const objectId = stringValue(recordValue(resolved.object)?.objectId);
+    if (!objectId) return undefined;
+    return yield* Effect.gen(function* () {
+      const result = yield* send(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration: `function() {
+            const shown = (element) => element.checkVisibility({ visibilityProperty: true });
+            if (this.localName !== 'input' || this.type !== 'text' || !shown(this)) return null;
+            const passwords = [...(this.form?.elements ?? [])].filter((element) => element.localName === 'input' && element.type === 'password');
+            const [password] = passwords;
+            return passwords.length === 1 && !shown(password) && !password.disabled && !password.readOnly ? password : null;
+          }`,
+          returnByValue: false,
+        },
+        node.sessionId,
+      );
+      const found = stringValue(recordValue(result.result)?.objectId);
+      if (recordValue(result.exceptionDetails) || !found) return undefined;
+      const described = yield* send("DOM.describeNode", { objectId: found }, node.sessionId).pipe(
+        Effect.ensuring(send("Runtime.releaseObject", { objectId: found }, node.sessionId).pipe(Effect.ignore)),
+      );
+      const backendNodeId = numberValue(recordValue(described.node)?.backendNodeId);
+      return backendNodeId ? { backendNodeId, sessionId: node.sessionId, contextId: node.contextId } : undefined;
+    }).pipe(Effect.ensuring(send("Runtime.releaseObject", { objectId }, node.sessionId).pipe(Effect.ignore)));
+  });
+
+  readonly #nodeFrameContextId = Effect.fn("BrowserCdp.nodeFrameContextId")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    backendNodeId: number,
+    sessionId: string | undefined,
+  ) {
+    const frames = frameIds(yield* send("Page.getFrameTree", {}, sessionId));
+    return (yield* this.#nodeFrameWorld(send, backendNodeId, sessionId, frames))?.contextId;
+  });
+
+  readonly #focusChain = Effect.fn("BrowserCdp.focusChain")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    backendNodeId: number,
+    sessionId: string | undefined,
+  ) {
+    const chain: Array<{ backendNodeId: number; sessionId: string | undefined; contextId: number }> = [];
+    let node = { backendNodeId, sessionId };
+    for (let depth = 0; depth <= MAX_FOCUSED_FRAME_DEPTH; depth += 1) {
+      const frames = frameIds(yield* send("Page.getFrameTree", {}, node.sessionId));
+      const world = yield* this.#nodeFrameWorld(send, node.backendNodeId, node.sessionId, frames);
+      if (!world) break;
+      const { frameId } = world;
+      chain.push({ ...node, contextId: world.contextId });
+      if (frameId === frames[0] && node.sessionId === undefined) return chain;
+      const owners =
+        frameId === frames[0]
+          ? [undefined, ...[...this.#targetSessions.values()].map((target) => target.sessionId)].filter(
+              (candidate) => candidate !== node.sessionId,
+            )
+          : [node.sessionId];
+      let owner: typeof node | undefined;
+      for (const ownerSession of owners) {
+        const found = yield* send("DOM.getFrameOwner", { frameId }, ownerSession).pipe(
+          Effect.catch(() => Effect.succeed(undefined)),
+        );
+        const ownerId = numberValue(found?.backendNodeId);
+        if (ownerId) {
+          owner = { backendNodeId: ownerId, sessionId: ownerSession };
+          break;
+        }
+      }
+      if (!owner) break;
+      node = owner;
+    }
+    return yield* browserFailure(new Error(sourceText("error.backend.browserTypingFocusMoved")));
+  });
+
   releaseViewButton(): void {
     this.#viewButton = null;
+  }
+
+  #pointerIn(sessionId: string | undefined): PointerPoint | undefined {
+    const pointer = this.#pointer;
+    return pointer && pointer.sessionId === sessionId ? pointer.point : undefined;
   }
 
   readonly navigate = Effect.fn("BrowserCdp.navigate")(function* (
@@ -2082,7 +3004,13 @@ export class BrowserCdpEngine {
     this.#disposed = true;
     yield* Scope.close(this.#scope, Exit.void);
     this.#retainDebugger = false;
+    this.#location = null;
+    this.#locationApplied = false;
+    clearImmediate(this.#idleDetach);
+    this.#idleDetach = undefined;
     this.#detachOwnedDebugger();
+    if (this.#dialogBoxPending) this.#cancelDialogBox = true;
+    this.#contents.emit(CANCEL_DIALOGS_EVENT);
     this.#targetSessions.clear();
     this.#targets.clear();
     this.#lastSnapshot = null;
@@ -2102,6 +3030,12 @@ export class BrowserCdpEngine {
   ): Effect.fn.Return<void, BrowserOperationError> {
     if (this.#namesCardValue(condition.text, condition.url))
       return yield* browserFailure(new Error("A wait cannot name a filled card value."));
+    if (this.#cardScrub.documentSecretShown && (condition.text || condition.url))
+      return yield* browserFailure(
+        new Error(
+          "A wait cannot check page text or the address while the page can show a password or code that OpenBot typed. Use snapshots until it navigates.",
+        ),
+      );
     yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
         const deadline = Date.now() + clamp(timeoutMs, 1, WAIT_TIMEOUT_MS);
@@ -2113,10 +3047,14 @@ export class BrowserCdpEngine {
             if (text) {
               matched &&= yield* pageContainsText(send, this.#snapshotTargets(), text, deadline);
             }
-            const target = condition.target;
+            const target =
+              condition.target &&
+              (condition.target.kind === "css" || condition.target.kind === "role" || condition.target.kind === "text")
+                ? { ...condition.target, nth: condition.target.nth ?? 0 }
+                : condition.target;
             if (target) {
               yield* Effect.gen({ self: this }, function* () {
-                yield* this.#resolveTargetEffect(send, target, deadline, true);
+                yield* this.#resolveTargetEffect(send, target, deadline, true, false);
               }).pipe(
                 Effect.catch(() =>
                   Effect.sync(() => {
@@ -2166,10 +3104,11 @@ export class BrowserCdpEngine {
     expression: string,
     awaitPromise = true,
     timeoutMs = ACTION_TIMEOUT_MS,
+    undefinedAsNull = false,
+    maxBytes = MAX_RESULT_BYTES,
   ): Effect.fn.Return<BrowserJsonValue, BrowserOperationError> {
     return yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
-        yield* send("Runtime.enable");
         const result = yield* send("Runtime.evaluate", {
           expression,
           awaitPromise,
@@ -2182,6 +3121,7 @@ export class BrowserCdpEngine {
         if (exception)
           return yield* browserFailure(new Error(`Browser evaluation failed: ${exceptionDescription(exception)}`));
         const remoteObject = recordValue(result.result);
+        if (undefinedAsNull && remoteObject?.type === "undefined") return null;
         if (!remoteObject || !("value" in remoteObject) || "unserializableValue" in remoteObject) {
           return yield* browserFailure(new Error("Browser evaluation result is not JSON-serializable."));
         }
@@ -2195,11 +3135,13 @@ export class BrowserCdpEngine {
         if (serialized === undefined)
           return yield* browserFailure(new Error("Browser evaluation result is not JSON-serializable."));
         const bytes = Buffer.byteLength(serialized, "utf8");
-        if (bytes > MAX_RESULT_BYTES) {
-          return yield* browserFailure(new Error(`Browser evaluation result exceeds 64 KB (${bytes} bytes).`));
+        if (bytes > maxBytes) {
+          return yield* browserFailure(
+            new Error(
+              `Browser evaluation result exceeds ${Math.round(maxBytes / 1024)} KB (${bytes} bytes). ${BROWSER_VALUE_TOO_LARGE}`,
+            ),
+          );
         }
-        // `serialized` is the value the caller receives, so parse that rather than asserting over
-        // `value`: JSON.stringify already dropped anything a JSON value cannot hold.
         const jsonValue: BrowserJsonValue = yield* browserSync(() => JSON.parse(serialized));
         return jsonValue;
       }),
@@ -2213,14 +3155,6 @@ export class BrowserCdpEngine {
     const deadline = Date.now() + timeoutMs;
     yield* this.#leaseEffect((send) =>
       Effect.gen({ self: this }, function* () {
-        // A form submission or a scripted redirect starts its navigation after the input that caused
-        // it returns, so the quiet wait can run in the document that is going away. Chromium rejects
-        // that evaluation when the page navigates. The navigation is the result of the action, not a
-        // failure of it: wait for the next document instead of reporting an error, because the
-        // caller then stops the load and leaves the tab on an empty document. The old document can
-        // also become quiet while the server prepares the next one. A page that never becomes quiet
-        // and changes its URL in place (`replaceState`) loads no new document, so it keeps the short
-        // quiet limit.
         while (true) {
           const navigationGeneration = this.#navigationGeneration;
           if (this.#contents.isLoading()) yield* waitForLoading(this.#contents, Math.max(1, deadline - Date.now()));
@@ -2308,6 +3242,7 @@ export class BrowserCdpEngine {
     target: BrowserTarget,
     deadline?: number,
     allowNonActionableRole = false,
+    describeAmbiguity = true,
   ): Effect.fn.Return<
     { backendNodeId?: number; sessionId?: string | undefined; x: number; y: number },
     BrowserOperationError
@@ -2320,6 +3255,15 @@ export class BrowserCdpEngine {
       )
     )
       return yield* browserFailure(new Error("A target cannot name a filled card value."));
+    if (
+      this.#cardScrub.documentSecretShown &&
+      (target.kind === "text" || target.kind === "css" || (target.kind === "role" && target.name !== undefined))
+    )
+      return yield* browserFailure(
+        new Error(
+          "While the page can show a password or code that OpenBot typed, use a ref from a fresh snapshot as the target until it navigates.",
+        ),
+      );
     if (target.kind === "point") {
       const metrics = yield* send("Page.getLayoutMetrics");
       const viewport = recordValue(metrics.cssLayoutViewport);
@@ -2335,14 +3279,22 @@ export class BrowserCdpEngine {
         return yield* browserFailure(new Error("Stale browser reference. Take a fresh snapshot before acting."));
       }
       const record = this.#targets.get(target.ref);
-      if (!record)
+      const sessionId = record?.targetId ? this.#targetSessions.get(record.targetId)?.sessionId : undefined;
+      if (!record || (record.targetId && sessionId === undefined))
         return yield* browserFailure(new Error("Element reference is no longer available. Take a fresh snapshot."));
-      const sessionId = record.targetId ? this.#targetSessions.get(record.targetId)?.sessionId : undefined;
       if (deadline !== undefined) {
         yield* browserSync(() => assertBeforeDeadline(deadline));
-        const current = yield* this.#targetFingerprint(send, record.backendNodeId, sessionId).pipe(
-          Effect.catch(() => Effect.succeed(null)),
-        );
+        const contextId = record.ownFrame
+          ? yield* this.#nodeFrameContextId(send, record.backendNodeId, sessionId).pipe(
+              Effect.catch(() => Effect.succeed(undefined)),
+            )
+          : undefined;
+        const current =
+          record.ownFrame && contextId === undefined
+            ? null
+            : yield* this.#targetFingerprint(send, record.backendNodeId, sessionId, record.drawnOnly, contextId).pipe(
+                Effect.catch(() => Effect.succeed(null)),
+              );
         yield* browserSync(() => assertBeforeDeadline(deadline));
         if (!current?.visible) return yield* browserFailure(new Error("Element reference is no longer visible."));
         if (
@@ -2361,45 +3313,67 @@ export class BrowserCdpEngine {
         y: 0,
       };
     }
+    const limit = target.nth === undefined ? MAX_TARGET_CANDIDATES : target.nth + 1;
     if (target.kind === "css") {
-      const matches: Array<{ objectId: string; sessionId?: string | undefined }> = [];
-      let ambiguous = false;
+      const matches: Array<{ objectId: string; sessionId?: string | undefined; targetId?: string | undefined }> = [];
+      const releaseMatches = () =>
+        Effect.all(
+          matches.map((match) =>
+            Effect.exit(send("Runtime.releaseObject", { objectId: match.objectId }, match.sessionId)),
+          ),
+          { concurrency: "unbounded" },
+        );
       yield* Effect.gen({ self: this }, function* () {
         for (const capture of this.#snapshotTargets(Number.POSITIVE_INFINITY)) {
-          const match = yield* cssObjectMatch(send, target.selector, capture.sessionId);
-          ambiguous ||= match.ambiguous;
-          if (match.objectId)
+          const found = yield* cssObjectMatch(send, target.selector, capture.sessionId, limit).pipe(
+            skipGoneFrame(capture.sessionId, []),
+          );
+          for (const objectId of found) {
             matches.push({
-              objectId: match.objectId,
+              objectId,
               ...(capture.sessionId === undefined ? {} : { sessionId: capture.sessionId }),
+              ...(capture.targetId === undefined ? {} : { targetId: capture.targetId }),
             });
+          }
+          if (matches.length >= limit) break;
         }
       }).pipe(
         Effect.catch((operationFailure) =>
-          Effect.gen({ self: this }, function* () {
-            const error = operationFailure.cause;
-            yield* Effect.all(
-              matches
-                .map((match) =>
-                  send("Runtime.releaseObject", { objectId: match.objectId }, match.sessionId).pipe(Effect.ignore),
-                )
-                .map((operation) => Effect.exit(operation)),
-              { concurrency: "unbounded" },
-            );
-            return yield* browserFailure(error);
+          Effect.gen(function* () {
+            yield* releaseMatches();
+            return yield* browserFailure(operationFailure.cause);
           }),
         ),
       );
-      if (ambiguous || matches.length > 1) {
+      if (target.nth !== undefined) {
+        const chosen = matches[target.nth];
+        const others = matches.filter((match) => match !== chosen);
         yield* Effect.all(
-          matches
-            .map((match) =>
-              send("Runtime.releaseObject", { objectId: match.objectId }, match.sessionId).pipe(Effect.ignore),
-            )
-            .map((operation) => Effect.exit(operation)),
+          others.map((match) =>
+            Effect.exit(send("Runtime.releaseObject", { objectId: match.objectId }, match.sessionId)),
+          ),
           { concurrency: "unbounded" },
         );
-        return yield* browserFailure(new Error(`CSS selector is ambiguous (at least 2 matches): ${target.selector}`));
+        matches.splice(0, matches.length, ...(chosen ? [chosen] : []));
+        if (!chosen && others.length) return yield* browserFailure(new Error(nthMissing(target, others.length)));
+      }
+      if (matches.length > 1) {
+        const summary = `CSS selector is ambiguous (at least ${Math.min(matches.length, MAX_TARGET_CANDIDATES)} matches): ${target.selector}`;
+        if (!describeAmbiguity) {
+          yield* releaseMatches();
+          return yield* browserFailure(new Error(summary));
+        }
+        const described = yield* Effect.forEach(matches.slice(0, MAX_TARGET_CANDIDATES), (match) =>
+          describedMatch(send, match.objectId, match, "").pipe(Effect.catch(() => Effect.succeed(undefined))),
+        ).pipe(Effect.ensuring(releaseMatches()));
+        const kept = described.flatMap((candidate, index) => (candidate ? [{ candidate, index }] : []));
+        return yield* this.#ambiguousTarget(
+          send,
+          summary,
+          kept.map(({ candidate }) => candidate),
+          deadline,
+          kept.map(({ index }) => index),
+        );
       }
       const match = matches[0];
       if (!match) return yield* browserFailure(new Error(`No element matches CSS selector: ${target.selector}`));
@@ -2427,33 +3401,36 @@ export class BrowserCdpEngine {
     const candidates: SemanticMatch[] = [];
     const seen = new Set<string>();
     for (const capture of this.#snapshotTargets(Number.POSITIVE_INFINITY)) {
-      for (const candidate of yield* semanticAxMatches(send, capture, target, allowNonActionableRole, deadline)) {
+      for (const candidate of yield* semanticAxMatches(
+        send,
+        capture,
+        target,
+        allowNonActionableRole,
+        deadline,
+        limit,
+      ).pipe(skipGoneFrame(capture.sessionId, []))) {
         const key = `${capture.targetId ?? "main"}:${candidate.backendNodeId}`;
         if (seen.has(key)) continue;
         seen.add(key);
         candidates.push(candidate);
-        if (candidates.length >= 2) break;
+        if (candidates.length >= limit) break;
       }
-      if (candidates.length >= 2) break;
+      if (candidates.length >= limit) break;
       if (target.kind === "text") {
-        const objectIds = yield* visibleTextObjectMatches(send, capture, target, deadline);
+        const objectIds = yield* visibleTextObjectMatches(send, capture, target, deadline, limit).pipe(
+          skipGoneFrame(capture.sessionId, []),
+        );
         yield* Effect.gen({ self: this }, function* () {
           for (const objectId of objectIds) {
-            const described = yield* send("DOM.describeNode", { objectId, depth: 0 }, capture.sessionId);
-            const node = recordValue(described.node);
-            const backendNodeId = numberValue(node?.backendNodeId);
-            if (!backendNodeId) continue;
-            const key = `${capture.targetId ?? "main"}:${backendNodeId}`;
+            const candidate = yield* describedMatch(send, objectId, capture, target.text).pipe(
+              skipGoneFrame(capture.sessionId, undefined),
+            );
+            if (!candidate) continue;
+            const key = `${capture.targetId ?? "main"}:${candidate.backendNodeId}`;
             if (seen.has(key)) continue;
             seen.add(key);
-            candidates.push({
-              backendNodeId,
-              ...(capture.sessionId === undefined ? {} : { sessionId: capture.sessionId }),
-              ...(capture.targetId === undefined ? {} : { targetId: capture.targetId }),
-              role: fallbackRole(node ?? {}),
-              name: target.text,
-            });
-            if (candidates.length >= 2) break;
+            candidates.push(candidate);
+            if (candidates.length >= limit) break;
           }
         }).pipe(
           Effect.ensuring(
@@ -2468,24 +3445,32 @@ export class BrowserCdpEngine {
           ),
         );
       }
-      if (candidates.length >= 2) break;
+      if (candidates.length >= limit) break;
     }
     if (navigationGeneration !== this.#navigationGeneration) {
       return yield* browserFailure(
         new Error("Page navigated during semantic target collection. Take a fresh snapshot."),
       );
     }
+    if (target.nth !== undefined) {
+      const chosen = candidates[target.nth];
+      if (!chosen) {
+        return yield* browserFailure(
+          new Error(
+            candidates.length
+              ? nthMissing(target, candidates.length)
+              : `No element matches ${describeBrowserTarget(target)}.`,
+          ),
+        );
+      }
+      candidates.splice(0, candidates.length, chosen);
+    }
     const [found] = candidates;
     if (!found) return yield* browserFailure(new Error(`No element matches ${describeBrowserTarget(target)}.`));
     if (candidates.length > 1) {
-      const sample = candidates
-        .slice(0, 5)
-        .map(
-          (candidate) =>
-            `${candidate.targetId ?? "main"}:${candidate.backendNodeId} ${candidate.role} “${candidate.name.slice(0, 80)}”`,
-        )
-        .join("; ");
-      return yield* browserFailure(new Error(`Target is ambiguous (at least 2 matches). Candidates: ${sample}`));
+      const summary = `Target is ambiguous (at least ${candidates.length} matches): ${describeBrowserTarget(target)}`;
+      if (!describeAmbiguity) return yield* browserFailure(new Error(summary));
+      return yield* this.#ambiguousTarget(send, summary, candidates, deadline);
     }
     return {
       backendNodeId: found.backendNodeId,
@@ -2495,11 +3480,63 @@ export class BrowserCdpEngine {
     };
   });
 
+  readonly #ambiguousTarget = Effect.fn("BrowserCdp.ambiguousTarget")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    summary: string,
+    candidates: readonly SemanticMatch[],
+    deadline?: number,
+    positions?: readonly number[],
+  ): Effect.fn.Return<never, BrowserOperationError> {
+    const key = (candidate: SemanticMatch) => `${candidate.targetId ?? "main"}:${candidate.backendNodeId}`;
+    const texts = new Map<string, TargetCandidateText>();
+    for (const sessionId of new Set(candidates.map((candidate) => candidate.sessionId))) {
+      if (deadline !== undefined && Date.now() >= deadline) break;
+      const own = candidates.filter((candidate) => candidate.sessionId === sessionId);
+      const described = yield* describeTargetCandidates(
+        send,
+        sessionId,
+        own.map((candidate) => candidate.backendNodeId),
+      ).pipe(Effect.catch(() => Effect.succeed([])));
+      own.forEach((candidate, index) => {
+        const text = described[index];
+        if (text) texts.set(key(candidate), text);
+      });
+    }
+    const labels = candidates.map((candidate) => candidate.name.slice(0, 120) || texts.get(key(candidate))?.text || "");
+    const revision = this.#lastSnapshot?.revision;
+    let missingRef = false;
+    const lines = candidates.map((candidate, index) => {
+      const text = texts.get(key(candidate));
+      const label = labels[index] ?? "";
+      const ref = revision === undefined ? undefined : `${revision}:${key(candidate)}`;
+      const tokens = [`${(positions?.[index] ?? index) + 1}.`];
+      if (ref !== undefined && this.#targets.has(ref)) tokens.push(`ref=${ref}`);
+      else missingRef = true;
+      if (candidate.role) tokens.push(candidate.role);
+      else if (text?.tag) tokens.push(`<${text.tag}>`);
+      tokens.push(JSON.stringify(label));
+      const shared = !label || labels.filter((other) => other === label).length > 1;
+      if (shared && text?.item && text.item !== label) tokens.push(`in ${JSON.stringify(text.item)}`);
+      return tokens.join(" ");
+    });
+    const message = [
+      `${summary}. No input was sent. Candidates:`,
+      ...lines,
+      "Act on the ref of the intended item, add nth (0 for candidate 1) to the target, or use a target that matches only that item." +
+        (missingRef ? " Take a fresh snapshot to get a ref for a candidate that has none." : "") +
+        " If the task does not say which item, ask the user.",
+    ].join("\n");
+    return yield* browserFailure(new Error(this.#cardScrub.text(message)));
+  });
+
   readonly #targetFingerprint = Effect.fn("BrowserCdp.targetFingerprint")(function* (
     this: BrowserCdpEngine,
     send: SendCommand,
     backendNodeId: number,
     sessionId?: string,
+    drawnOnly = false,
+    contextId?: number,
   ): Effect.fn.Return<
     { role: string; name: string; tag: string; visibleText: string; visible: boolean },
     BrowserOperationError
@@ -2511,13 +3548,13 @@ export class BrowserCdpEngine {
         this.#callOnNode(
           send,
           backendNodeId,
-          String.raw`function() {
+          String.raw`function(drawnOnly) {
           if (this.nodeType !== 1 || !this.isConnected || this.getClientRects().length === 0) return null;
           let element = this;
           while (element) {
-            if (element.hidden || element.inert || String(element.getAttribute('aria-hidden')).toLowerCase() === 'true') return null;
+            if (Element.prototype.hasAttribute.call(element, 'hidden') || Element.prototype.hasAttribute.call(element, 'inert') || (!drawnOnly && String(element.getAttribute('aria-hidden')).toLowerCase() === 'true')) return null;
             const style = getComputedStyle(element);
-            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.contentVisibility === 'hidden' || style.opacity === '0') return null;
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.contentVisibility === 'hidden' || (!drawnOnly && style.opacity === '0')) return null;
             const parent = element.parentElement;
             if (parent) element = parent;
             else {
@@ -2527,8 +3564,9 @@ export class BrowserCdpEngine {
           }
           return { visibleText: String(this.innerText ?? this.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 500) };
         }`,
-          [],
+          [drawnOnly],
           sessionId,
+          contextId,
         ),
       ],
       { concurrency: "unbounded" },
@@ -2537,11 +3575,17 @@ export class BrowserCdpEngine {
     const axNodes = Array.isArray(partialAxTree.nodes) ? partialAxTree.nodes.filter(isRecord) : [];
     const ax = axNodes.find((candidate) => numberValue(candidate.backendDOMNodeId) === backendNodeId) ?? axNodes[0];
     const state = recordValue(pageState);
+    const visibleText = stringValue(state?.visibleText);
+    const identity = drawnOnly
+      ? controlIdentity(node ?? {}, ax, visibleText)
+      : {
+          role: ax ? axValue(ax.role).toLowerCase() || fallbackRole(node ?? {}) : fallbackRole(node ?? {}),
+          name: ax ? axValue(ax.name).slice(0, 500) : "",
+        };
     return {
-      role: ax ? axValue(ax.role).toLowerCase() || fallbackRole(node ?? {}) : fallbackRole(node ?? {}),
-      name: ax ? axValue(ax.name).slice(0, 500) : "",
+      ...identity,
       tag: (stringValue(node?.localName) || stringValue(node?.nodeName)).toLowerCase(),
-      visibleText: stringValue(state?.visibleText),
+      visibleText,
       visible: state !== undefined,
     };
   });
@@ -2603,7 +3647,11 @@ export class BrowserCdpEngine {
     for (const point of points) {
       const hit = yield* send(
         "DOM.getNodeForLocation",
-        { x: Math.round(point.x), y: Math.round(point.y), includeUserAgentShadowDOM: true },
+        {
+          x: Math.round(point.x + numberValue(viewport?.pageX)),
+          y: Math.round(point.y + numberValue(viewport?.pageY)),
+          includeUserAgentShadowDOM: true,
+        },
         sessionId,
       );
       const hitId = numberValue(hit.backendNodeId);
@@ -2623,6 +3671,42 @@ export class BrowserCdpEngine {
     );
   });
 
+  readonly #elementClipEffect = Effect.fn("BrowserCdp.elementClip")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    target: BrowserTarget,
+    deadline?: number,
+  ): Effect.fn.Return<Electron.Rectangle, BrowserOperationError> {
+    const resolved = yield* this.#resolveElementEffect(send, target, deadline);
+    if (resolved.sessionId !== undefined)
+      return yield* browserFailure(
+        new Error("This element is in a frame that the image cannot clip. Call screenshot without a target."),
+      );
+    const { backendNodeId } = resolved;
+    yield* send("DOM.scrollIntoViewIfNeeded", { backendNodeId });
+    const box = yield* send("DOM.getBoxModel", { backendNodeId });
+    const quad = recordValue(box.model)?.border;
+    const corners = Array.isArray(quad) ? quad.filter(isFiniteNumber).slice(0, 8) : [];
+    const metrics = yield* send("Page.getLayoutMetrics", {});
+    const viewport = recordValue(metrics.cssLayoutViewport);
+    const xs = corners.filter((_, index) => index % 2 === 0);
+    const ys = corners.filter((_, index) => index % 2 === 1);
+    const margin = 8;
+    const left = Math.max(0, Math.min(...xs) - margin);
+    const top = Math.max(0, Math.min(...ys) - margin);
+    const right = Math.min(numberValue(viewport?.clientWidth), Math.max(...xs) + margin);
+    const bottom = Math.min(numberValue(viewport?.clientHeight), Math.max(...ys) + margin);
+    if (corners.length < 8 || right - left < 1 || bottom - top < 1)
+      return yield* browserFailure(new Error("Element has no visible bounds."));
+    const zoom = this.#contents.getZoomFactor();
+    return {
+      x: Math.floor(left * zoom),
+      y: Math.floor(top * zoom),
+      width: Math.ceil((right - left) * zoom),
+      height: Math.ceil((bottom - top) * zoom),
+    };
+  });
+
   readonly #callOnNode = Effect.fn("BrowserCdp.callOnNode")(function* (
     this: BrowserCdpEngine,
     send: SendCommand,
@@ -2630,8 +3714,9 @@ export class BrowserCdpEngine {
     declaration: string,
     args: unknown[],
     sessionId?: string,
+    contextId?: number,
   ): Effect.fn.Return<unknown, BrowserOperationError> {
-    const executionContextId = yield* automationContextId(send, sessionId);
+    const executionContextId = contextId ?? (yield* automationContextId(send, sessionId));
     const resolved = yield* send("DOM.resolveNode", { backendNodeId, executionContextId }, sessionId);
     const objectId = stringValue(recordValue(resolved.object)?.objectId);
     if (!objectId) return yield* browserFailure(new Error("Element is no longer attached to the document."));
@@ -2658,6 +3743,41 @@ export class BrowserCdpEngine {
         }).pipe(Effect.orDie),
       ),
     );
+  });
+
+  readonly #replacementSelectEffect = Effect.fn("BrowserCdp.replacementSelect")(function* (
+    this: BrowserCdpEngine,
+    send: SendCommand,
+    labels: string[],
+    x: number,
+    y: number,
+    sessionId?: string,
+  ): Effect.fn.Return<number | null, BrowserOperationError> {
+    const executionContextId = yield* automationContextId(send, sessionId);
+    const found = yield* send(
+      "Runtime.callFunctionOn",
+      {
+        executionContextId,
+        functionDeclaration: `function(labels, x, y) {
+          const candidates = Array.from(document.querySelectorAll('select')).filter(select =>
+            !select.multiple && select.options.length === labels.length &&
+            Array.from(select.options).every((option, index) => (option.label || option.text) === labels[index]));
+          return candidates.find(select => {
+            const box = select.getBoundingClientRect();
+            return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+          }) ?? null;
+        }`,
+        arguments: [{ value: labels }, { value: x }, { value: y }],
+        returnByValue: false,
+      },
+      sessionId,
+    );
+    const objectId = stringValue(recordValue(found.result)?.objectId);
+    if (!objectId) return null;
+    return yield* Effect.gen(function* () {
+      const described = yield* send("DOM.describeNode", { objectId, depth: 0 }, sessionId);
+      return numberValue(recordValue(described.node)?.backendNodeId) || null;
+    }).pipe(Effect.ensuring(send("Runtime.releaseObject", { objectId }, sessionId).pipe(Effect.ignore)));
   });
 
   readonly #optionBackendNodeIdEffect = Effect.fn("BrowserCdp.optionBackendNodeId")(function* (
@@ -2726,6 +3846,8 @@ export class BrowserCdpEngine {
   ): Effect.fn.Return<T, BrowserOperationError> {
     if (this.#disposed || this.#closing || this.#contents.isDestroyed())
       return yield* browserFailure(new Error("Browser tab was closed."));
+    if (this.#contents.isCrashed())
+      return yield* browserFailure(new Error("The page of this browser tab stopped. Load it again with navigate."));
     if (!this.#contents.debugger.isAttached()) {
       yield* browserSync(() => this.#contents.debugger.attach("1.3"));
       this.#ownsDebugger = true;
@@ -2733,12 +3855,22 @@ export class BrowserCdpEngine {
     this.#activeLeases += 1;
     const send: SendCommand = (method, params = {}, sessionId) =>
       Effect.gen({ self: this }, function* () {
-        const result = yield* browserCall(() => this.#contents.debugger.sendCommand(method, params, sessionId));
+        const result = yield* browserCall(() => this.#contents.debugger.sendCommand(method, params, sessionId)).pipe(
+          Effect.tapError((failure) =>
+            Effect.sync(() => {
+              if (sessionId !== undefined && isSessionGone(failure)) this.#forgetTargetSession(sessionId);
+            }),
+          ),
+        );
         if (!isDynamicRecord(result))
           return yield* browserFailure(new Error(`CDP ${method} returned an invalid result.`));
         return result;
       });
     return yield* Effect.gen({ self: this }, function* () {
+      if ((this.#dialogWatches.size > 0 || this.#viewDialogWatches > 0) && this.#ownsDebugger && !this.#pageEnabled) {
+        yield* send("Page.enable");
+        this.#pageEnabled = true;
+      }
       yield* send("Emulation.setFocusEmulationEnabled", { enabled: true });
       if (attachFrames) {
         yield* send("Target.setAutoAttach", {
@@ -2750,16 +3882,40 @@ export class BrowserCdpEngine {
       }
       const environment = this.#appliedEnvironment(this.#environment);
       if (environment) yield* this.#applyEnvironmentEffect(send, environment);
+      if (this.#location && !this.#locationApplied) {
+        yield* send("Emulation.setGeolocationOverride", {
+          latitude: this.#location.latitude,
+          longitude: this.#location.longitude,
+          accuracy: this.#location.accuracyMeters ?? BROWSER_LOCATION_DEFAULT_ACCURACY,
+        });
+        this.#locationApplied = true;
+      }
       return yield* operation(send);
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           this.#activeLeases -= 1;
-          if (this.#activeLeases === 0 && !this.#retainDebugger) this.#detachOwnedDebugger();
+          this.#releaseIdleDebugger();
+          this.#restoreIdleFocus();
         }),
       ),
     );
   });
+
+  #restoreIdleFocus(): void {
+    if (!this.#idleFocusOff || this.#activeLeases > 0) return;
+    setImmediate(() => {
+      if (!this.#idleFocusOff || !this.#mayEmulateIdleFocus()) return;
+      void this.#contents.debugger
+        .sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false })
+        .catch(() => {});
+    });
+  }
+
+  #mayEmulateIdleFocus(): boolean {
+    if (!this.#ownsDebugger || this.#activeLeases > 0 || this.#disposed || this.#closing) return false;
+    return !this.#contents.isDestroyed() && this.#contents.debugger.isAttached();
+  }
 
   #detachOwnedDebugger(): void {
     if (!this.#ownsDebugger) return;
@@ -2770,8 +3926,14 @@ export class BrowserCdpEngine {
   }
 
   #clearDebuggerSessions(): void {
+    this.#locationApplied = false;
     this.#targetSessions.clear();
     this.#highlightSessionId = undefined;
+    this.#pageEnabled = false;
+    if (this.#dialog) {
+      this.#dialog = undefined;
+      this.#signalDialogChange();
+    }
   }
 
   readonly #applyEnvironmentEffect = Effect.fn("BrowserCdp.applyEnvironment")(function* (
@@ -2786,7 +3948,6 @@ export class BrowserCdpEngine {
         width: environment.viewport.width,
         height: environment.viewport.height,
         deviceScaleFactor: environment.viewport.deviceScaleFactor,
-        // Viewport presets deliberately do not alter browser identity or mobile page semantics.
         mobile: false,
         screenWidth: environment.viewport.width,
         screenHeight: environment.viewport.height,
@@ -2808,20 +3969,19 @@ export class BrowserCdpEngine {
     yield* send("Emulation.setEmulatedMedia", { features: [] });
   });
 
-  /**
-   * The environment the page gets: the tab's own, with the page size of the newest view that asked
-   * for one when the tab fills its panel. A size the agent set for the tab is not replaced.
-   */
   #appliedEnvironment(environment: BrowserEnvironment | null): BrowserEnvironment | null {
     const viewport = this.#viewViewports.at(-1);
     if (!viewport || environment?.viewport.mode === "custom") return environment;
     return {
       colorScheme: environment?.colorScheme ?? "system",
       reducedMotion: environment?.reducedMotion ?? false,
-      // A scale of 0 keeps the display's own, so the page stays sharp on the host's screen.
       viewport: { mode: "custom", width: viewport.width, height: viewport.height, deviceScaleFactor: 0, preset: null },
     };
   }
+}
+
+function nthMissing(target: BrowserTarget, matches: number): string {
+  return `${describeBrowserTarget(target)} has no match at that index: it matches ${matches} element${matches === 1 ? "" : "s"}, and nth counts from 0.`;
 }
 
 function assertTypingProgressBeforeDeadline(deadline: number | undefined, sent: number, total: number): void {
@@ -2850,6 +4010,25 @@ function uniquePoints(points: Array<{ x: number; y: number }>): Array<{ x: numbe
   });
 }
 
+const describedMatch = Effect.fn("Browser.describedMatch")(function* (
+  send: SendCommand,
+  objectId: string,
+  location: { sessionId?: string | undefined; targetId?: string | undefined },
+  name: string,
+) {
+  const described = yield* send("DOM.describeNode", { objectId, depth: 0 }, location.sessionId);
+  const node = recordValue(described.node);
+  const backendNodeId = numberValue(node?.backendNodeId);
+  if (!backendNodeId) return undefined;
+  return {
+    backendNodeId,
+    ...(location.sessionId === undefined ? {} : { sessionId: location.sessionId }),
+    ...(location.targetId === undefined ? {} : { targetId: location.targetId }),
+    role: fallbackRole(node ?? {}),
+    name,
+  } satisfies SemanticMatch;
+});
+
 const hitActivatesTarget = Effect.fn("Browser.hitActivatesTarget")(function* (
   send: SendCommand,
   candidate: number,
@@ -2860,8 +4039,6 @@ const hitActivatesTarget = Effect.fn("Browser.hitActivatesTarget")(function* (
   const executionContextId = yield* automationContextId(send, sessionId);
   const objectIds: string[] = [];
   return yield* Effect.gen(function* () {
-    // describeNode does not reliably include parentId. Resolve both nodes in
-    // our isolated world so a button's own child is not treated as an overlay.
     for (const backendNodeId of [target, candidate]) {
       const resolved = yield* send("DOM.resolveNode", { backendNodeId, executionContextId }, sessionId);
       const objectId = stringValue(recordValue(resolved.object)?.objectId);
@@ -2872,11 +4049,9 @@ const hitActivatesTarget = Effect.fn("Browser.hitActivatesTarget")(function* (
       "Runtime.callFunctionOn",
       {
         objectId: objectIds[0],
-        // A pseudo-element hit, such as a styled label's ::after, belongs to its element. A click
-        // on a label activates the control it names, as with a custom radio over a hidden input.
         functionDeclaration: `function(candidate) {
           const start = candidate instanceof CSSPseudoElement ? candidate.element : candidate;
-          for (let node = start; node; node = node.parentNode || node.host) {
+          for (let node = start; node; node = node.assignedSlot || node.parentNode || node.host) {
             if (node === this) return true;
             if (node.localName === 'label' && node.control === this) return true;
           }
@@ -2972,9 +4147,7 @@ const waitForDomQuietAcrossTargets = Effect.fn("Browser.waitForDomQuietAcrossTar
           capture.sessionId,
         );
       }).pipe(
-        // A frame whose timers do not run, such as a 1x1 cross-origin ad frame, never reaches the
-        // deadline timer above, and a frame that answers nothing never returns. Either one would hold
-        // every caller until the caller's own deadline.
+        skipGoneFrame(capture.sessionId, { result: { type: "boolean", value: true } }),
         Effect.timeoutOrElse({
           duration: deadlineMs,
           orElse: () => Effect.succeed({ result: { type: "boolean", value: false } }),
@@ -2988,7 +4161,6 @@ const waitForDomQuietAcrossTargets = Effect.fn("Browser.waitForDomQuietAcrossTar
   }
 });
 
-/** Runs in the automation world. Returns true when the document shows the value anywhere a snapshot reads. */
 const SECRET_SCAN_FUNCTION = `function(secret) {
   const found = (value) => typeof value === 'string' && value.includes(secret);
   if (found(document.title) || found(location.href)) return true;
@@ -3031,10 +4203,6 @@ function documentIdsExpression(documentIds: string[]): string {
     const seen = new Set();
     const ids = [];
     let scanned = 0;
-    // The same walk target discovery uses, because it has to reach the same documents: an upload can
-    // be assigned to an input in an iframe nested inside a shadow root, and \`querySelectorAll\` stops
-    // at the shadow boundary. A document this misses looks closed to the caller, which frees the
-    // staged files the still-open input is holding.
     while (pending.length && scanned < ${MAX_SNAPSHOT_SCANNED_NODES} && wanted.size > 0) {
       const root = pending.shift();
       if (!root || seen.has(root)) continue;
@@ -3054,8 +4222,6 @@ function documentIdsExpression(documentIds: string[]): string {
         }
       }
     }
-    // Completeness is what the caller needs and cannot infer: an id absent from a truncated scan was
-    // never looked for, while an id absent from an exhaustive one is genuinely gone.
     return { ids, complete: wanted.size === 0 || scanned < ${MAX_SNAPSHOT_SCANNED_NODES} };
   })()`;
 }

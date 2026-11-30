@@ -8,13 +8,12 @@ const args: Parameters<typeof ServerRail>[0] = {
   servers: STORY_SERVERS,
   onSelect: fn(),
   onSetMuted: fn(),
-  onSetNotificationLevel: fn(),
+  onOpenNotificationSettings: fn(),
   onReorder: fn(),
   onAdd: fn(),
   onOpenSettings: fn(),
   onLeave: fn(),
   onDelete: fn(),
-  // The stopped hosted server in `mock-hosted-servers.ts`.
   canDelete: (serverId) => serverId === "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
 };
 
@@ -63,7 +62,7 @@ function InteractiveServerRail(props: Parameters<typeof ServerRail>[0]) {
         props.onReorder(serverIds);
       }}
       onSetMuted={props.onSetMuted}
-      onSetNotificationLevel={props.onSetNotificationLevel}
+      onOpenNotificationSettings={props.onOpenNotificationSettings}
       onAdd={props.onAdd}
       onOpenSettings={props.onOpenSettings}
       onLeave={props.onLeave}
@@ -109,7 +108,6 @@ export const RemoteSelected: Story = {
   },
 };
 
-/** A server that the user joined and does not own, so its menu can leave it. */
 export const JoinedServer: Story = {
   args: {
     servers: STORY_SERVERS.map((server) => (server.id === "team" ? { ...server, role: "member" as const } : server)),
@@ -120,7 +118,6 @@ export const Muted: Story = {
   args: { servers: STORY_SERVERS.map((server) => ({ ...server, notificationsMuted: server.kind === "remote" })) },
 };
 
-/** A remote server muted for one hour, with notifications set to only when it needs me. */
 export const MutedUntil: Story = {
   args: {
     servers: STORY_SERVERS.map((server) =>

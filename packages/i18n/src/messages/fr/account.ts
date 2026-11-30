@@ -20,6 +20,7 @@ export const messages = {
   "account.usage.notReported": "Aucune limite signalée",
   "account.usage.value.notReported": "Non signalée",
   "account.usage.providerNotReported": "Aucune donnée d’utilisation",
+  "account.usage.readFailed": "Impossible de lire l’utilisation",
   "account.usage.row.unavailable": "{name}, indisponible",
   "account.usage.row.notReported": "{name}, utilisation non signalée",
   "account.usage.row.loading": "{name}, chargement",
@@ -38,7 +39,12 @@ export const messages = {
   "account.usage.window.minutes": "{minutes} min",
   "account.usage.window.cursorModels": "Modèles Cursor",
   "account.usage.window.otherModels": "Autres modèles",
+  "account.usage.window.total": "Total",
   "account.usage.window.group": "{group} · {window}",
+  "account.usage.window.remaining": "{percent} restant",
+  "account.usage.paceLines": "Lignes de rythme : {name}",
+  "account.usage.paceLines.show": "Afficher les lignes de rythme",
+  "account.usage.paceLines.hide": "Masquer les lignes de rythme",
   "account.update.failedRetry": "La mise à jour a échoué. Réessayez.",
   "account.update.managedByHost": "Gérée par l’hôte",
   "account.update.restart": "Redémarrer",
@@ -54,6 +60,7 @@ export const messages = {
   "account.update.downloadLabel": "Télécharger la mise à jour. Nouvelle mise à jour disponible.",
   "account.update.available": "Nouvelle mise à jour disponible",
   "account.update.ready": "Mise à jour prête",
+  "account.update.notInstalled": "Installation échouée",
   "account.update.progress": "Progression du téléchargement de la mise à jour",
   "account.login.connectingTitle": "Connexion à OpenBot",
   "account.login.unavailableTitle": "Service indisponible",
@@ -64,6 +71,8 @@ export const messages = {
   "account.login.unavailableDescription": "OpenBot ne peut pas joindre le service de compte pour le moment.",
   "account.login.signInDescription":
     "Utilisez votre e-mail pour vous connecter ou créer un compte. Nous vous enverrons un code à usage unique.",
+  "account.login.keyringChangedDescription":
+    "Le trousseau du système a perdu votre dernière connexion. OpenBot conserve désormais les connexions dans son propre fichier sur cet ordinateur. Connectez-vous encore une fois.",
   "account.login.codeAccepted": "Votre code a été accepté.",
   "account.login.codeSent": "Nous avons envoyé un code à {email}.",
   "account.login.connectingSecurely": "Connexion sécurisée…",
@@ -101,4 +110,5 @@ export const messages = {
   "account.language.previous": "Langue précédente",
   "account.language.next": "Langue suivante",
   "account.language.continue": "Continuer",
+  "account.language.change": "Changer de langue",
 } as const satisfies PartialTranslation<typeof source>;

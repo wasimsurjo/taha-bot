@@ -20,6 +20,7 @@ export const messages = {
   "account.usage.notReported": "Nessun limite comunicato",
   "account.usage.value.notReported": "Non comunicato",
   "account.usage.providerNotReported": "Nessuna lettura dell'utilizzo",
+  "account.usage.readFailed": "Impossibile leggere l’utilizzo",
   "account.usage.row.unavailable": "{name}, non disponibile",
   "account.usage.row.notReported": "{name}, utilizzo non comunicato",
   "account.usage.row.loading": "{name}, caricamento",
@@ -38,7 +39,12 @@ export const messages = {
   "account.usage.window.minutes": "{minutes} min",
   "account.usage.window.cursorModels": "Modelli Cursor",
   "account.usage.window.otherModels": "Altri modelli",
+  "account.usage.window.total": "Totale",
   "account.usage.window.group": "{group} · {window}",
+  "account.usage.window.remaining": "{percent} rimanente",
+  "account.usage.paceLines": "Linee di ritmo: {name}",
+  "account.usage.paceLines.show": "Mostra linee di ritmo",
+  "account.usage.paceLines.hide": "Nascondi linee di ritmo",
   "account.update.failedRetry": "Aggiornamento non riuscito. Riprova.",
   "account.update.managedByHost": "Gestito dall'host",
   "account.update.restart": "Riavvia",
@@ -54,6 +60,7 @@ export const messages = {
   "account.update.downloadLabel": "Scarica l'aggiornamento. Nuovo aggiornamento disponibile.",
   "account.update.available": "Nuovo aggiornamento disponibile",
   "account.update.ready": "Aggiornamento pronto",
+  "account.update.notInstalled": "Installazione fallita",
   "account.update.progress": "Avanzamento del download dell'aggiornamento",
   "account.login.connectingTitle": "Connessione a OpenBot",
   "account.login.unavailableTitle": "Servizio non disponibile",
@@ -64,6 +71,8 @@ export const messages = {
   "account.login.unavailableDescription": "Al momento OpenBot non riesce a raggiungere il servizio account.",
   "account.login.signInDescription":
     "Usa la tua email per accedere o creare un account. Ti invieremo un codice monouso.",
+  "account.login.keyringChangedDescription":
+    "Il portachiavi di sistema ha perso il tuo ultimo accesso. Ora OpenBot conserva gli accessi in un proprio file su questo computer. Accedi ancora una volta.",
   "account.login.codeAccepted": "Il codice è stato accettato.",
   "account.login.codeSent": "Abbiamo inviato un codice a {email}.",
   "account.login.connectingSecurely": "Connessione sicura…",
@@ -101,4 +110,5 @@ export const messages = {
   "account.language.previous": "Lingua precedente",
   "account.language.next": "Lingua successiva",
   "account.language.continue": "Continua",
+  "account.language.change": "Cambia lingua",
 } as const satisfies PartialTranslation<typeof source>;

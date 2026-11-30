@@ -1,12 +1,3 @@
-/**
- * The optional OpenCode Go key.
- *
- * OpenCode's free models run with no account, so this dialog is an addition and never a gate: it
- * says so first, and it opens from a provider row that is already usable. A saved key is reported
- * as a fact and never read back into the input -- main has no getter for it, and a renderer that
- * could show a key would carry it into every screenshot and crash report that follows.
- */
-
 import { isKeyOnlyProvider } from "@openbot/contracts/agent-providers";
 import type {
   AgentProviderId,
@@ -30,7 +21,6 @@ import {
 import { createSignal, onSettled, Show } from "solid-js";
 import { useText } from "../../text";
 
-/** The text of each provider whose key this dialog saves. Muse, Gemini and Claude also sign in without a key. */
 const KEY_TEXT = {
   opencode: {
     name: "OpenCode Go",
@@ -48,6 +38,7 @@ const KEY_TEXT = {
     name: "Gemini",
     title: "provider.geminiKey.title",
     description: "provider.geminiKey.description",
+    descriptionHost: "provider.geminiKey.descriptionHost",
     label: "provider.geminiKey.label",
   },
   claude: {
@@ -56,41 +47,54 @@ const KEY_TEXT = {
     description: "provider.claudeKey.description",
     label: "provider.claudeKey.label",
   },
+  codex: {
+    name: "OpenAI",
+    title: "provider.codexKey.title",
+    description: "provider.codexKey.description",
+    descriptionHost: "provider.codexKey.descriptionHost",
+    label: "provider.codexKey.label",
+  },
   inception: {
     name: "Inception",
     title: "provider.inceptionKey.title",
     description: "provider.inceptionKey.description",
+    descriptionHost: "provider.inceptionKey.descriptionHost",
     label: "provider.inceptionKey.label",
   },
   deepseek: {
     name: "DeepSeek",
     title: "provider.deepseekKey.title",
     description: "provider.deepseekKey.description",
+    descriptionHost: "provider.deepseekKey.descriptionHost",
     label: "provider.deepseekKey.label",
   },
   openrouter: {
     name: "OpenRouter",
     title: "provider.openrouterKey.title",
     description: "provider.openrouterKey.description",
+    descriptionHost: "provider.openrouterKey.descriptionHost",
     label: "provider.openrouterKey.label",
   },
-} as const satisfies Record<string, { name: string; title: AppTextKey; description: AppTextKey; label: AppTextKey }>;
+} as const satisfies Record<string, KeyDialogText>;
 
-/** A provider whose API key this dialog saves. */
+export interface KeyDialogText {
+  name: string;
+  title: AppTextKey;
+  description: AppTextKey;
+  descriptionHost?: AppTextKey;
+  label: AppTextKey;
+}
+
 export type KeyDialogProvider = keyof typeof KEY_TEXT;
 
-/** Whether `provider` has a key in this dialog. */
 export function isKeyDialogProvider(provider: AgentProviderId): provider is KeyDialogProvider {
   return Object.hasOwn(KEY_TEXT, provider);
 }
 
-/** The provider-key half of the desktop API, narrowed so a test can pass four functions. */
 export interface ProviderKeyApi {
-  /**
-   * Whether the host gives a saved Claude key to the Claude CLI: this computer, or a joined server
-   * with `claude-api-key-v1`. An older host stores the key and never reads it.
-   */
   readsClaudeKey?: boolean | undefined;
+  readsCodexKey?: boolean | undefined;
+  onHost?: boolean | undefined;
   getProviderApiKeyState: (provider: AgentProviderId) => Promise<ProviderApiKeyState>;
   setProviderApiKey: (input: { provider: AgentProviderId; key: string }) => Promise<unknown>;
   clearProviderApiKey: (provider: AgentProviderId) => Promise<unknown>;
@@ -100,12 +104,8 @@ export interface ProviderKeyApi {
 export interface OpenCodeKeyDialogProps {
   api: ProviderKeyApi;
   provider?: KeyDialogProvider;
+  text?: KeyDialogText | undefined;
   onClose: () => void;
-  /**
-   * Retries the connection without touching credentials. Without it a failed free provider with
-   * no stored key could never retry from here: saving needs a key, removing needs one saved,
-   * and closing answers nothing.
-   */
   onReconnect?: (() => void | Promise<void>) | undefined;
 }
 
@@ -114,7 +114,11 @@ type DialogPhase = "idle" | "loading" | "saving" | "removing";
 export function OpenCodeKeyDialog(props: OpenCodeKeyDialogProps) {
   const { t, errorMessage } = useText();
   const provider = () => props.provider ?? "opencode";
-  const text = () => KEY_TEXT[provider()];
+  const text = (): KeyDialogText => props.text ?? KEY_TEXT[provider()];
+  const description = (): AppTextKey => {
+    const entry = text();
+    return (props.api.onHost ? entry.descriptionHost : undefined) ?? entry.description;
+  };
   const [key, setKey] = createSignal("");
   const [stored, setStored] = createSignal<ProviderApiKeyStatus>("missing");
   const [phase, setPhase] = createSignal<DialogPhase>("loading");
@@ -126,6 +130,10 @@ export function OpenCodeKeyDialog(props: OpenCodeKeyDialogProps) {
   });
 
   async function readState(): Promise<void> {
+    if (provider() === "codex") {
+      setPhase("idle");
+      return;
+    }
     setPhase("loading");
     try {
       setStored((await props.api.getProviderApiKeyState(provider())).status);
@@ -143,8 +151,6 @@ export function OpenCodeKeyDialog(props: OpenCodeKeyDialogProps) {
     setError(null);
     try {
       await props.api.setProviderApiKey({ provider: provider(), key: value });
-      // The typed key is dropped rather than kept as a draft: OpenCode has restarted with it, and
-      // the dialog keeps no copy of a secret it no longer needs.
       setKey("");
       props.onClose();
     } catch (cause) {
@@ -187,13 +193,11 @@ export function OpenCodeKeyDialog(props: OpenCodeKeyDialogProps) {
           <Dialog.Content class="opencode-key-dialog" as="section">
             <header class="opencode-key-header">
               <Dialog.Title class="opencode-key-title">{t(text().title)}</Dialog.Title>
-              {/* One line that is always the dialog's whole message: the default pitch, the saved
-                  fact, or the unreadable warning. A second text block would repeat it. */}
               <Dialog.Description class="opencode-key-description">
                 <Show
                   when={stored() === "saved"}
                   fallback={
-                    <Show when={stored() === "unreadable"} fallback={t(text().description)}>
+                    <Show when={stored() === "unreadable"} fallback={t(description())}>
                       {t("provider.openCodeKey.unreadable")}
                     </Show>
                   }
@@ -241,14 +245,12 @@ export function OpenCodeKeyDialog(props: OpenCodeKeyDialogProps) {
                 <Button type="button" variant="ghost" disabled={busy()} onClick={props.onClose}>
                   {t("common.cancel")}
                 </Button>
-                {/* Gemini's and Claude's reconnect is an account sign-in, which a saved key
-                    overrides. The row's Connect offers it once the key is removed. A key-only provider,
-                    such as Inception, has nothing to reconnect with until a key is saved. */}
                 <Show
                   when={
                     props.onReconnect &&
                     provider() !== "antigravity" &&
                     provider() !== "claude" &&
+                    provider() !== "codex" &&
                     !(isKeyOnlyProvider(provider()) && stored() === "missing")
                   }
                 >

@@ -1,28 +1,69 @@
 import type { PlanLimitRow, PlanLimitTone } from "@openbot/team-client/plan-limits";
 import { useThemeColor } from "heroui-native/hooks";
-import { useId } from "react";
+import { useEffect, useId } from "react";
 import { View } from "react-native";
+import Animated, { Easing, ReduceMotion, useAnimatedProps, useSharedValue, withTiming } from "react-native-reanimated";
 import Svg, { Circle, Defs, G, Mask, Rect } from "react-native-svg";
 import { useCSSVariable } from "uniwind";
 import { ProviderMark } from "@/features/servers/components/provider-mark";
 import { planLimitWindowKey } from "@/features/servers/model/plan-limits";
 
-/** The desktop rail ring, scaled from its 34 pt: the stroke and the space between rings. */
 const STROKE_RATIO = 2.25 / 34;
 const SPACING_RATIO = 4.5 / 34;
-const LOGO_RATIO = 12 / 34;
+export const LOGO_RATIO = 12 / 34;
+
+export const PLAN_LIMIT_TONE_TEXT = {
+  neutral: "",
+  warning: "text-warning-text",
+  critical: "text-danger-text",
+} as const satisfies Record<PlanLimitTone, string>;
+
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
+const FILL_DURATION_MS = 600;
+
+export function RingArc({
+  center,
+  radius,
+  stroke,
+  color,
+  percent,
+}: {
+  center: number;
+  radius: number;
+  stroke: number;
+  color: string;
+  percent: number;
+}) {
+  const circumference = 2 * Math.PI * radius;
+  const filled = useSharedValue(percent);
+  useEffect(() => {
+    filled.set(
+      withTiming(percent, { duration: FILL_DURATION_MS, easing: EASE_OUT, reduceMotion: ReduceMotion.System }),
+    );
+  }, [filled, percent]);
+  const props = useAnimatedProps(() => ({
+    strokeDashoffset: (circumference * (100 - filled.get())) / 100,
+  }));
+  return (
+    <AnimatedCircle
+      cx={center}
+      cy={center}
+      r={radius}
+      stroke={color}
+      strokeWidth={stroke}
+      strokeDasharray={`${circumference} ${circumference}`}
+      fill="none"
+      animatedProps={props}
+    />
+  );
+}
 
 function useToneColors(): Record<PlanLimitTone, string> {
   const [success, warning, danger] = useCSSVariable(["--openbot-success", "--openbot-warning", "--openbot-danger"]);
   return { neutral: String(success), warning: String(warning), critical: String(danger) };
 }
 
-/**
- * The limits of one provider account as concentric rings, as on the desktop rail: the outer ring is
- * the longest window, the inner ring the shortest. Each arc shows how much is left, in the tone of that
- * window. The provider mark is in the middle. It is an image: the button that holds it has the label.
- * A `cutout` clears a circle of the rings, where another ring lies over this one, on any background.
- */
 export function PlanLimitRing({
   row,
   size,
@@ -55,9 +96,8 @@ export function PlanLimitRing({
           <G rotation={-90} origin={`${center}, ${center}`}>
             {windows.map((window, index) => {
               const radius = outer - index * spacing;
-              const circumference = 2 * Math.PI * radius;
               return (
-                <G key={planLimitWindowKey(window, index)}>
+                <G key={planLimitWindowKey(window, windows.length - 1 - index)}>
                   <Circle
                     cx={center}
                     cy={center}
@@ -67,14 +107,12 @@ export function PlanLimitRing({
                     strokeWidth={stroke}
                     fill="none"
                   />
-                  <Circle
-                    cx={center}
-                    cy={center}
-                    r={radius}
-                    stroke={tones[window.tone]}
-                    strokeWidth={stroke}
-                    strokeDasharray={`${(circumference * window.remainingPercent) / 100} ${circumference}`}
-                    fill="none"
+                  <RingArc
+                    center={center}
+                    radius={radius}
+                    stroke={stroke}
+                    color={tones[window.tone]}
+                    percent={window.remainingPercent}
                   />
                 </G>
               );

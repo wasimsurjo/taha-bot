@@ -5,13 +5,15 @@ import { useText } from "@openbot/ui/text";
 import { createEffect, createSignal, createStore, createUniqueId, For, Match, Show, Switch, untrack } from "solid-js";
 import { desktopAnalytics } from "../../analytics";
 import { ComputerUseSetup } from "../computer-use/ComputerUseSetup";
-import { FirstRunChoice } from "./FirstRunChoice";
+import { FirstRunChoice, FirstRunTeam } from "./FirstRunChoice";
+import { FirstRunExistingServers, type FirstRunServer } from "./FirstRunExistingServers";
 import { FirstRunLaunch } from "./FirstRunLaunch";
 import { FirstRunPlanStep } from "./FirstRunPlanStep";
 import { firstRunTransition } from "./first-run-transition";
 import { OnboardingComputerVisual } from "./OnboardingComputerVisual";
 import { createOnboardingAvatarVariant, createOnboardingTeam, onboardingSessionSeed } from "./onboarding-avatars";
 import type { OnboardingJourney } from "./onboarding-context";
+import { onboardingPort } from "./onboarding-port";
 import { FREE_PROVIDER } from "./onboarding-provider-rows";
 import { createSetupProviders, type SetupProviderProps } from "./SetupProviderPicker";
 import { createSetupNext } from "./setup-next";
@@ -19,38 +21,33 @@ import { createSetupNext } from "./setup-next";
 export interface FirstRunFlowProps extends SetupProviderProps {
   state: AppSetupState;
   platform: DesktopPlatform;
-  /**
-   * Records the choice. The model is `null` for a built-in provider, which keeps its own default, and
-   * names the endpoint the user just described when they chose their own.
-   */
   onSave: (provider: AgentProviderId, model: AgentModelId | null, journey: OnboardingJourney) => Promise<void>;
-  /** Runs when the provider step is shown. First run scans once, so the host ignores a repeat. */
+  onAnalyticsChoice: (enabled: boolean, chosen: boolean) => void;
   onProviderStepShown?: () => void;
-  /** The logo colour of this build, for the splash that shows while the app opens. */
   logoVariant?: AppLogoVariant;
+  existingServers?: readonly FirstRunServer[];
+  onOpenServer?: (serverId: string, provider: AgentProviderId) => Promise<boolean>;
 }
 
 const TEAM_SIZE = 7;
+const TERMS_URL = "https://openbot.run/terms";
+const PRIVACY_URL = "https://openbot.run/privacy";
 
 type FirstRunStep = "choose" | "plan" | "computer";
-/** How the user starts: on free models, or on a plan they connect. `null` until they choose. */
 type FirstRunPath = "free" | "plan" | null;
 
 interface FirstRunState {
   step: FirstRunStep;
   path: FirstRunPath;
   saving: boolean;
-  /** The user asked to open OpenBot before the provider was ready, so setup ends when it is. */
   finishWhenReady: boolean;
-  /** The user left the plan step with "Start free instead". */
   skipped: boolean;
+  analytics: boolean;
+  analyticsTouched: boolean;
+  startNew: boolean;
+  openingServer: string | null;
 }
 
-/**
- * First run with one question first: start free, or connect a plan. The free path needs no
- * sign-in. Its provider downloads from the moment first run opens, so it is often ready when the
- * user chooses. Only macOS asks for the Computer Use permissions; other systems have none.
- */
 export function FirstRunFlow(props: FirstRunFlowProps) {
   const { t, errorMessage } = useText();
   const [state, setState] = createStore<FirstRunState>({
@@ -59,22 +56,26 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     saving: false,
     finishWhenReady: false,
     skipped: false,
+    analytics: false,
+    analyticsTouched: false,
+    startNew: false,
+    openingServer: null,
   });
-  /**
-   * The first-run screen sits on the dialog layer, so a row menu portalled to `body` would paint
-   * behind it. Menus mount here instead.
-   */
+  void onboardingPort()
+    .getAnalyticsDefault()
+    .then(({ enabled }) =>
+      setState((current) => {
+        if (!current.analyticsTouched) current.analytics = enabled;
+      }),
+    )
+    .catch(() => undefined);
   const [screenElement, setScreenElement] = createSignal<HTMLElement | undefined>();
   const providers = createSetupProviders(props, undefined, { includeFree: () => state.path !== "plan" });
   const next = createSetupNext(providers);
   const nextReasonId = createUniqueId();
   const computerAvatar = createOnboardingAvatarVariant(onboardingSessionSeed(), "computer");
-  // The first screen and the splash show the same team, so the agents that greet the user also jump
-  // while the app opens.
   const team = createOnboardingTeam(onboardingSessionSeed(), TEAM_SIZE);
-  /** The free provider downloads once on its own. A failed download waits for the user. */
   let freeDownloadRequested = false;
-  /** The free provider is started once on its own. A failed start waits for the user. */
   let freeStartRequested = false;
 
   const stepsFor = (path: FirstRunPath): FirstRunStep[] => {
@@ -94,10 +95,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     },
   );
 
-  // Most users start free, so its download starts before they choose. It waits until the status says
-  // there is no OpenCode CLI: a user with their own gets no download. It goes to the host directly,
-  // because the row action would also choose the provider and fix the plan rows before the user saw
-  // them. A failed request leaves the provider not downloaded; "Start free" tries again and says why.
   createEffect(
     () => {
       const free = option(FREE_PROVIDER);
@@ -110,9 +107,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     },
   );
 
-  // The free provider starts when its runtime is on disk. The first connection only asks the CLI
-  // for its models, and the permission step gives it time to answer. A provider refresh ignores a
-  // connection, so the start waits for it to end.
   createEffect(
     () => {
       const free = state.path === "free" ? option(FREE_PROVIDER) : undefined;
@@ -131,8 +125,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     },
   );
 
-  // Open waits for the provider; a failed download or start stops the wait, and the reason says why.
-  // A request that fails before either begins stops it in `stopWaitUnlessSent`.
   createEffect(
     () => ({
       waiting: state.finishWhenReady,
@@ -151,14 +143,21 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     },
   );
 
-  /** Records an action on the step shown now, with the path the user chose. */
-  function trackStep(action: "viewed" | "next" | "back" | "skipped", path: FirstRunPath = state.path): void {
-    desktopAnalytics.track("onboarding_step", { step: state.step, action, ...(path ? { path } : {}) });
+  const existingShown = () =>
+    state.step === "choose" &&
+    !state.startNew &&
+    state.path === null &&
+    !state.analyticsTouched &&
+    (props.existingServers?.length ?? 0) > 0;
+  const shownStep = () => (existingShown() ? "existing" : state.step);
+
+  function trackStep(
+    action: "viewed" | "next" | "back" | "skipped",
+    path: FirstRunPath | "existing" = state.path,
+  ): void {
+    desktopAnalytics.track("onboarding_step", { step: shownStep(), action, ...(path ? { path } : {}) });
   }
-  createEffect(
-    () => state.step,
-    () => untrack(() => trackStep("viewed")),
-  );
+  createEffect(shownStep, () => untrack(() => trackStep("viewed")));
 
   function moveTo(step: FirstRunStep): void {
     providers.clearErrors();
@@ -169,9 +168,9 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     });
   }
 
-  // A write shows in reads only after the next flush, so this reads no state that it writes.
   function startFree(): void {
     const fromPlan = state.step === "plan";
+    if (!fromPlan) props.onAnalyticsChoice(state.analytics, state.analyticsTouched);
     trackStep(fromPlan ? "skipped" : "next", "free");
     providers.chooseProvider(FREE_PROVIDER);
     setState((current) => {
@@ -179,14 +178,11 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
       if (fromPlan) current.skipped = true;
     });
     retryFree();
-    // The step after the first question; the plan step's "Start free instead" also lands there.
     const following = stepsFor("free")[1];
     if (following) {
       moveTo(following);
       return;
     }
-    // With no other step, the first question is where the user waits for the free provider. The
-    // wait opens the app when it is ready, at once if it is ready now.
     if (state.step !== "choose") moveTo("choose");
     setState((current) => {
       current.finishWhenReady = true;
@@ -195,6 +191,7 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
 
   function usePlan(): void {
     if (providers.selectedProvider() === FREE_PROVIDER && !providers.customSelected()) providers.clearChoice();
+    props.onAnalyticsChoice(state.analytics, state.analyticsTouched);
     trackStep("next", "plan");
     setState((current) => {
       current.path = "plan";
@@ -202,10 +199,8 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     moveTo("plan");
   }
 
-  /** Only the plan step and Open wait for the provider: the free path continues while it starts. */
   function nextStep(): void {
     const following = steps()[stepNumber()];
-    // A blocked plan step only starts the connection, so it is not a "next".
     if (following && state.step === "plan" && !providers.selectedProviderConnected()) {
       next.connectSelected();
       return;
@@ -230,7 +225,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     });
   }
 
-  /** Downloads the free provider again, or starts it again, after it failed. */
   function retryFree(): void {
     const free = option(FREE_PROVIDER);
     const phase = free?.runtimeStatus?.phase;
@@ -245,11 +239,40 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     }
   }
 
-  /** A rejected request changes no provider status, so the wait for the provider stops here. */
   function stopWaitUnlessSent(sent: boolean): void {
     if (sent) return;
     setState((current) => {
       current.finishWhenReady = false;
+    });
+  }
+
+  async function openServer(server: FirstRunServer): Promise<void> {
+    if (state.openingServer !== null || !props.onOpenServer) return;
+    props.onAnalyticsChoice(state.analytics, state.analyticsTouched);
+    trackStep("next", "existing");
+    setState((current) => {
+      current.openingServer = server.id;
+    });
+    providers.setError("");
+    const failed = t("onboarding.existing.openFailed", { name: server.name });
+    try {
+      if (await props.onOpenServer(server.id, FREE_PROVIDER)) return;
+      providers.setError(failed);
+    } catch (cause) {
+      providers.setError(errorMessage(cause, failed), cause);
+    }
+    setState((current) => {
+      current.openingServer = null;
+    });
+  }
+
+  function startNew(): void {
+    trackStep("skipped");
+    providers.clearErrors();
+    void firstRunTransition("step", () => {
+      setState((current) => {
+        current.startNew = true;
+      });
     });
   }
 
@@ -269,7 +292,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     });
     providers.setError("");
     try {
-      // A built-in provider keeps its own default model, so only the custom row sends one.
       await props.onSave(provider, providers.customSelected() ? providers.customModel() : null, {
         ...(state.path ? { path: state.path } : {}),
         skipped: state.skipped,
@@ -283,11 +305,9 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
   }
 
   const busy = () => state.saving || state.finishWhenReady;
-  /** While first run waits to open the app, the splash covers the steps. It comes and goes in a transition. */
   const [launchShown, setLaunchShown] = createSignal(false);
   createEffect(busy, (waiting) => {
     if (waiting === launchShown()) return;
-    // The update runs a frame later. Saving can fail before it, so it reads the state it applies then.
     void firstRunTransition("open", () => {
       setLaunchShown(busy());
     });
@@ -300,7 +320,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
   const mainLabel = () => {
     if (lastStep()) return t("onboarding.action.open");
     if (state.step === "plan" && !providers.selectedProviderConnected()) {
-      // The button then starts the download, so it says so.
       const phase = option(providers.selectedProvider())?.runtimeStatus?.phase;
       return phase === "not-downloaded" || phase === "download-error"
         ? t("common.download")
@@ -308,10 +327,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
     }
     return t("onboarding.action.next");
   };
-  /**
-   * The reason shows only where the user waits for the provider. The free path does not wait on
-   * the permission step, and the first question waits only when it is also the last step.
-   */
   const blockedReason = () => {
     if (state.step === "choose" ? state.path !== "free" || !lastStep() : state.path === "free" && !lastStep()) {
       return "";
@@ -352,17 +367,44 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
             </nav>
           </Show>
 
-          <div class="onboarding-step" data-step={state.step}>
+          <div class="onboarding-step" data-step={shownStep()}>
             <Switch>
               <Match when={state.step === "choose"}>
-                <FirstRunChoice
-                  team={team}
-                  disabled={busy()}
-                  loading={busy()}
-                  reason={blockedReason()}
-                  onStartFree={startFree}
-                  onUsePlan={usePlan}
-                />
+                <section class="first-run-choice" aria-labelledby="onboarding-title">
+                  <FirstRunTeam team={team} />
+                  <Show
+                    when={existingShown()}
+                    fallback={
+                      <FirstRunChoice
+                        team={team}
+                        disabled={busy()}
+                        loading={busy()}
+                        reason={blockedReason()}
+                        onStartFree={startFree}
+                        onUsePlan={usePlan}
+                        analytics={state.analytics}
+                        onAnalyticsChange={(enabled) =>
+                          setState((current) => {
+                            current.analytics = enabled;
+                            current.analyticsTouched = true;
+                          })
+                        }
+                        onOpenTerms={() => void onboardingPort().openUrl(TERMS_URL)}
+                        onOpenPrivacy={() => void onboardingPort().openUrl(PRIVACY_URL)}
+                      />
+                    }
+                  >
+                    <FirstRunExistingServers
+                      servers={props.existingServers ?? []}
+                      opening={state.openingServer}
+                      disabled={busy()}
+                      onOpen={(server) => void openServer(server)}
+                      onStartNew={startNew}
+                      onOpenTerms={() => void onboardingPort().openUrl(TERMS_URL)}
+                      onOpenPrivacy={() => void onboardingPort().openUrl(PRIVACY_URL)}
+                    />
+                  </Show>
+                </section>
               </Match>
 
               <Match when={state.step === "plan"}>
@@ -402,7 +444,6 @@ export function FirstRunFlow(props: FirstRunFlowProps) {
               >
                 {mainLabel()}
               </Button>
-              {/* Named by the button above, so the reason is read out with it rather than hunted for. */}
               <Show when={blockedReason()}>
                 {(reason) => (
                   <p class="onboarding-next-reason" id={nextReasonId}>

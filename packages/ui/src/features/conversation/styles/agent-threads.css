@@ -1,28 +1,54 @@
-/* The threads of an agent: tabs, a menu and a rename field in the chat header. */
-
-/*
- * The tabs take the free width of the header and scroll when they do not fit. The margin keeps "+"
- * apart from the model picker in a narrow header; it is the gap between the header actions.
- */
 .conversation-heading-group:has(.agent-threads-header) {
   min-width: 0;
   flex: 1 1 0;
-  margin-right: 6px;
+  margin-inline-end: 6px;
 }
 
-/* The same gap as between two tabs, so "+" and the thread list read as part of the tab row. */
 .agent-threads-header {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: 3px;
-  margin-left: 4px;
+  margin-inline-start: 4px;
 }
 
-/*
- * Only the two icon buttons are left, and they cannot be narrower. The agent name gives way instead.
- * It shortens only in this mode, so its width cannot move the row into another mode.
- */
+.conversation-title.ui-button[data-tab] {
+  height: var(--openbot-control-sm);
+  gap: var(--openbot-space-1-5);
+  padding-block: 0;
+  padding-inline: var(--openbot-space-1-5) var(--openbot-space-2);
+  border-radius: var(--openbot-radius-md);
+  color: var(--openbot-text-secondary);
+}
+
+.conversation-title.ui-button[data-tab] h1 {
+  color: inherit;
+  font-size: var(--openbot-text-sm);
+}
+
+.conversation-title.ui-button[data-tab]:hover {
+  background: var(--openbot-bg-control-hover);
+  color: var(--openbot-text-primary);
+}
+
+.conversation-title.ui-button[data-tab][data-selected] {
+  background: var(--openbot-bg-control-active);
+  color: var(--openbot-text-primary);
+}
+
+.conversation-heading-group:has(> .conversation-title[data-tab] + .agent-threads-header) {
+  gap: 0;
+}
+
+.conversation-heading-group:has(.conversation-title[data-tab]) .agent-threads-header {
+  margin-inline-start: 1px;
+}
+
+.conversation-heading-group:has(.agent-threads-tabs, .agent-threads-header:not([data-mode="tabs"]))
+  .conversation-agent-title-room {
+  display: none;
+}
+
 .agent-threads-header[data-mode="minimal"] {
   flex-shrink: 0;
 }
@@ -32,11 +58,34 @@
   flex-shrink: 1;
 }
 
-.conversation-heading-group:has(.agent-threads-header[data-mode="minimal"]) .conversation-title h1 {
-  min-width: 0;
+.conversation-heading-group:has(.agent-threads-header[data-fold]) .conversation-title {
+  position: relative;
+  flex-shrink: 0;
+  padding-inline-end: var(--openbot-space-1-5);
+}
+
+.conversation-heading-group:has(.agent-threads-header[data-fold]) .conversation-title h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  text-overflow: ellipsis;
+  clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.conversation-heading-group:has(.agent-threads-header[data-fold]:not([data-fold="name"])) {
+  overflow: clip;
+}
+
+.conversation-header:has(.agent-threads-header[data-fold]:not([data-fold="name"]))
+  .provider-model-trigger
+  > .provider-model-chevron {
+  display: none;
+}
+
+.agent-threads-header:is([data-fold="list"], [data-fold="all"]),
+.conversation-heading-group:has(.agent-threads-header[data-fold="all"]) .conversation-title {
+  visibility: hidden;
 }
 
 .agent-threads-tabs-area {
@@ -51,31 +100,32 @@
   min-width: 0;
 }
 
-/* The rename field covers its tab. Its text starts where the tab title starts. */
 .agent-threads-rename.ui-input {
   position: absolute;
   top: 50%;
   z-index: 2;
   height: var(--openbot-control-sm);
-  padding: 0 calc(var(--openbot-space-3) - 1px);
-  font-size: var(--openbot-text-md);
-  font-weight: var(--openbot-weight-medium);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--openbot-text-sm);
   transform: translateY(-50%);
 }
 
-/* The shared sliding tabs, without the bar: in the header only the selected tab has a fill. */
 .agent-threads-tabs.ui-sliding-tabs {
   min-width: 0;
   max-width: 100%;
-  /* "+" and the thread list follow the last tab directly. */
-  padding-right: 0;
+  padding-inline-end: 0;
   overflow-x: auto;
+  gap: var(--openbot-space-1);
   background: transparent;
   box-shadow: none;
   scrollbar-width: none;
+
+  direction: ltr;
 }
 
-/* A soft edge where more tabs are out of view. */
 .agent-threads-tabs[data-more-before] {
   mask-image: linear-gradient(to right, transparent, var(--openbot-text-primary) 24px);
 }
@@ -95,22 +145,29 @@
 }
 
 .agent-threads-tabs .agent-threads-fill {
-  background: var(--openbot-bg-surface);
+  border-radius: var(--openbot-radius-md);
+  background: var(--openbot-bg-control-active);
 }
 
-/* The trigger that keeps the agent's own chat selected in the tabs. It never shows. */
 .agent-threads-tabs .agent-threads-main-key {
   display: none;
 }
 
 .agent-threads-tab.ui-sliding-tabs-trigger {
   display: inline-flex;
-  max-width: 200px;
-  flex: 0 0 auto;
+  width: 140px;
+  min-width: 96px;
+  max-width: 140px;
+  flex: 0 1 auto;
   align-items: center;
-  gap: 4px;
+  gap: var(--openbot-space-1-5);
+  padding-block: 0;
+  padding-inline: var(--openbot-space-1-5) var(--openbot-space-2);
+  border-radius: var(--openbot-radius-md);
+  color: var(--openbot-text-secondary);
+  font-size: var(--openbot-text-sm);
+  font-weight: var(--openbot-weight-regular);
   animation: agent-threads-tab-in var(--openbot-duration-normal) var(--openbot-ease-out);
-  /* The other tabs slide when a tab moves past them. */
   transition:
     color var(--sliding-tabs-duration) var(--sliding-tabs-ease),
     transform var(--sliding-tabs-duration) var(--sliding-tabs-ease);
@@ -122,48 +179,100 @@
   text-overflow: ellipsis;
 }
 
-/* The close control takes no space. It shows over the end of the tab on hover, so a tab keeps its
-   width when it is selected and "+" follows the last tab directly. */
-.agent-threads-tab-close {
-  position: absolute;
-  top: 50%;
-  right: 4px;
-  display: inline-grid;
-  width: 20px;
-  height: 20px;
-  place-items: center;
-  border-radius: var(--openbot-radius-sm);
-  color: var(--openbot-text-muted);
-  opacity: 0;
-  transform: translateY(-50%);
+.agent-threads-title-numbered {
+  display: flex;
+  white-space: nowrap;
 }
 
-/* The tab of an open right-click menu looks hovered, so the user sees which tab the menu acts on. */
-.agent-threads-tab.ui-sliding-tabs-trigger[data-menu-open] {
-  background-color: var(--openbot-hover);
+.agent-threads-title-root {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-threads-title-number {
+  flex: none;
+  white-space: pre;
+}
+
+.agent-threads-tab.ui-sliding-tabs-trigger[data-renaming] {
+  outline: 1px solid var(--openbot-border-focus);
+  outline-offset: -1px;
+  background-color: var(--openbot-bg-control-active);
   color: var(--openbot-text-primary);
 }
 
-.agent-threads-tab:hover .agent-threads-tab-close {
+.agent-threads-tab[data-renaming] .agent-threads-tab-title {
+  visibility: hidden;
+}
+
+.agent-threads-tab.ui-sliding-tabs-trigger:not([aria-selected="true"], [data-renaming]):is(:hover, [data-menu-open]) {
+  background-color: var(--openbot-bg-control-hover);
+  color: var(--openbot-text-primary);
+}
+
+.agent-threads-tab-close {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--openbot-icon-md);
+  height: var(--openbot-icon-md);
+  border-radius: var(--openbot-radius-pill);
+}
+
+.agent-threads-tab-icon,
+.agent-threads-tab-x {
+  grid-area: 1 / 1;
+}
+
+.agent-threads-tab-icon {
+  display: grid;
+  opacity: 0.7;
+}
+
+.agent-threads-tab-icon > svg,
+.agent-threads-tab-x {
+  width: var(--openbot-icon-sm);
+  height: var(--openbot-icon-sm);
+}
+
+.agent-threads-tab-x {
+  opacity: 0;
+}
+
+.agent-threads-tab:hover:where(:not([data-renaming])) .agent-threads-tab-close {
+  background: var(--openbot-bg-control-hover);
+}
+
+.agent-threads-tab:hover:where(:not([data-renaming])) .agent-threads-tab-icon {
+  opacity: 0;
+}
+
+.agent-threads-tab:hover:where(:not([data-renaming])) .agent-threads-tab-x {
   opacity: 1;
 }
 
-/* On hover the title fades under the close control. */
-.agent-threads-tab:hover .agent-threads-tab-title {
-  mask-image: linear-gradient(to left, transparent 14px, var(--openbot-text-primary) 28px);
-}
-
 .agent-threads-tab-close:hover {
-  background: var(--openbot-hover);
+  background: var(--openbot-bg-control-active);
   color: var(--openbot-text-primary);
 }
 
-.agent-threads-tab-close svg {
-  width: 14px;
-  height: 14px;
+.agent-threads-tab[data-renaming] .agent-threads-tab-close {
+  pointer-events: none;
 }
 
-/* As tall as a tab and with its corners, so a hover fill on "+" matches the tab fill. */
+.agent-threads-tab-close:has(.agent-threads-state) {
+  width: auto;
+  min-width: var(--openbot-icon-md);
+  height: auto;
+  min-height: var(--openbot-icon-md);
+}
+
+.agent-threads-tab:not(:hover) .agent-threads-tab-icon:has(.agent-threads-state) {
+  opacity: 1;
+}
+
 .agent-threads-icon-button.ui-button {
   width: var(--openbot-control-sm);
   height: var(--openbot-control-sm);
@@ -172,31 +281,43 @@
   color: var(--openbot-text-muted);
 }
 
-/* A narrow header: the open thread as one button, with the fill and type of a selected tab. The
-   chevron says that it opens the thread list. */
 .agent-threads-switcher.ui-button {
   min-width: 0;
-  max-width: 240px;
+  max-width: 200px;
   height: var(--openbot-control-sm);
   flex: 0 1 auto;
-  gap: 4px;
-  border-radius: var(--openbot-radius-sm);
-  background: var(--openbot-bg-surface);
-  padding: 0 6px 0 var(--openbot-space-3);
+  gap: var(--openbot-space-1-5);
+  border-radius: var(--openbot-radius-md);
+  background-color: var(--openbot-bg-control-active);
+  padding-block: 0;
+  padding-inline: var(--openbot-space-1-5) var(--openbot-space-1);
   color: var(--openbot-text-primary);
-  font-size: var(--openbot-text-md);
-  font-weight: var(--openbot-weight-medium);
-  line-height: var(--openbot-leading-sm);
+  font-size: var(--openbot-text-sm);
+  font-weight: var(--openbot-weight-regular);
 }
 
 .agent-threads-switcher.ui-button:hover,
 .agent-threads-switcher.ui-button[aria-expanded="true"] {
-  background: var(--openbot-hover);
+  background-color: var(--openbot-bg-control-hover);
+}
+
+.agent-threads-switcher-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  min-width: var(--openbot-icon-md);
+  min-height: var(--openbot-icon-md);
+}
+
+.agent-threads-switcher-icon > svg {
+  width: var(--openbot-icon-sm);
+  height: var(--openbot-icon-sm);
+  opacity: 0.7;
 }
 
 .agent-threads-switcher-chevron {
-  width: 16px;
-  height: 16px;
+  width: var(--openbot-icon-sm);
+  height: var(--openbot-icon-sm);
   flex: none;
   color: var(--openbot-text-muted);
 }
@@ -205,8 +326,6 @@
   width: 320px;
 }
 
-/* The list scrolls without a scrollbar. An edge with more threads behind it fades out. The
- * selectors outrank the global .scroll-fade-* masks. */
 .agent-threads-menu-list {
   --agent-threads-fade-top: 0px;
   --agent-threads-fade-bottom: 0px;
@@ -237,9 +356,53 @@
   gap: 8px;
 }
 
-/* The open thread has the hover color, in place of a check. */
 .agent-threads-menu .agent-threads-menu-list .agent-threads-menu-item[aria-current] {
   background: var(--ui-menu-item-hover);
+}
+
+.agent-threads-menu-stem {
+  display: flex;
+  flex: none;
+  align-self: stretch;
+  margin-block: calc(var(--openbot-space-1-5) * -1);
+}
+
+.agent-threads-stem-rail,
+.agent-threads-stem-elbow {
+  position: relative;
+  width: 16px;
+}
+
+.agent-threads-stem-line::before,
+.agent-threads-stem-elbow::before,
+.agent-threads-stem-elbow::after {
+  position: absolute;
+  inset-inline-start: 7px;
+  border: 0 solid color-mix(in srgb, var(--openbot-text-muted) 60%, transparent);
+  content: "";
+}
+
+.agent-threads-stem-line::before,
+.agent-threads-stem-elbow::before {
+  inset-block: 0;
+  border-inline-start-width: 1px;
+}
+
+.agent-threads-stem-elbow::after {
+  top: 50%;
+  inset-inline-end: 0;
+  border-top-width: 1px;
+}
+
+.agent-threads-stem-last::before {
+  inset-inline-end: 0;
+  bottom: 50%;
+  border-bottom-width: 1px;
+  border-end-start-radius: 6px;
+}
+
+.agent-threads-stem-last::after {
+  content: none;
 }
 
 .agent-threads-menu-title {
@@ -250,8 +413,6 @@
   white-space: nowrap;
 }
 
-/* The time shows in full, also on a 12-hour clock. Its minimum width keeps the badges in one column,
- * on whole pixels, so their icons stay centred. */
 .agent-threads-menu-time {
   min-width: 44px;
   flex: 0 0 auto;
@@ -262,7 +423,6 @@
   text-align: end;
 }
 
-/* A state badge, as on a sidebar row. */
 .agent-threads-state {
   display: inline-flex;
   height: 16px;
@@ -272,7 +432,28 @@
   border-radius: var(--openbot-radius-pill);
 }
 
-/* The pill of the sidebar badge, with the dots while the agent works. */
+.agent-threads-unread {
+  width: 8px;
+  height: 8px;
+  background: var(--openbot-unread-surface);
+}
+
+.agent-threads-menu-button.ui-button,
+.agent-threads-switcher.ui-button {
+  position: relative;
+}
+
+.agent-threads-menu-unread {
+  position: absolute;
+  inset-block-start: var(--openbot-space-0-5);
+  inset-inline-end: var(--openbot-space-0-5);
+  width: 8px;
+  height: 8px;
+  border-radius: var(--openbot-radius-pill);
+  background: var(--openbot-unread-surface);
+  pointer-events: none;
+}
+
 .agent-threads-state-working {
   width: 24px;
   background: var(--openbot-bg-control);
@@ -286,37 +467,43 @@
   }
 }
 
-/* A tab that needs the user wears a soft tint of its badge, at 40% of the badge strength, so the
-   badge stays the strongest mark. The tint is an image layer, so it also shows over the selection
-   fill and on a moving tab. */
-.agent-threads-tab[data-attention] {
+.agent-threads-tab[data-attention],
+.agent-threads-switcher[data-attention],
+.side-panel-thread-tab[data-attention] {
   background-image: linear-gradient(var(--agent-threads-tint), var(--agent-threads-tint));
 }
 
-.agent-threads-tab[data-attention="waiting"] {
+:is(.agent-threads-tab, .agent-threads-switcher, .side-panel-thread-tab)[data-attention="waiting"] {
   --agent-threads-tint: color-mix(in srgb, var(--openbot-warning-soft) 40%, var(--openbot-transparent));
 }
 
-.agent-threads-tab[data-attention="failed"] {
+:is(.agent-threads-tab, .agent-threads-switcher, .side-panel-thread-tab)[data-attention="failed"] {
   --agent-threads-tint: color-mix(in srgb, var(--openbot-danger-soft) 40%, var(--openbot-transparent));
 }
 
-/* The tabs measure their own fill. Kobalte's fill stays hidden. */
 .agent-threads-tabs .ui-sliding-tabs-pill:not(.agent-threads-fill) {
   display: none;
 }
 
-/* A soft line between two tabs. It hides next to the selected or hovered tab, as the fill marks it. */
-.agent-threads-tab + .agent-threads-tab::before {
+.agent-threads-tab + .agent-threads-tab::before,
+:where(.conversation-heading-group:has(.conversation-title[data-tab]))
+  .agent-threads-main-key
+  + .agent-threads-tab::before {
   position: absolute;
   top: 50%;
-  left: -2px;
+  inset-inline-start: calc(var(--openbot-space-1) / -2 - 0.5px);
   width: 1px;
-  height: 14px;
-  background: var(--openbot-border-grouped);
+  height: var(--openbot-icon-lg);
+  background: var(--openbot-border-strong);
   content: "";
   transform: translateY(-50%);
   transition: opacity var(--openbot-duration-fast) var(--openbot-ease-out);
+}
+
+:where(.conversation-heading-group:has(.conversation-title:is([data-selected], :hover)))
+  .agent-threads-main-key
+  + .agent-threads-tab::before {
+  opacity: 0;
 }
 
 .agent-threads-tab[aria-selected="true"]::before,
@@ -328,8 +515,6 @@
   opacity: 0;
 }
 
-/* A tab that the pointer moves follows the pointer directly. The dividers and the close control
-   hide until it is in its new place. */
 .agent-threads-tabs[data-dragging] {
   cursor: grabbing;
   user-select: none;
@@ -339,11 +524,15 @@
   cursor: grabbing;
 }
 
-/* The moving tab wears the fill itself, so it covers the tabs that it passes. */
-.agent-threads-tab.ui-sliding-tabs-trigger[data-dragged] {
+.agent-threads-tab.ui-sliding-tabs-trigger[data-dragged=""] {
   z-index: 2;
-  background-color: var(--openbot-bg-surface);
+  background-color: var(--openbot-bg-control-active);
+  color: var(--openbot-text-primary);
   transition: color var(--sliding-tabs-duration) var(--sliding-tabs-ease);
+}
+
+.agent-threads-tab.ui-sliding-tabs-trigger[data-dragged="away"] {
+  opacity: 0.4;
 }
 
 .agent-threads-tabs[data-dragging] .agent-threads-fill {
@@ -351,31 +540,44 @@
 }
 
 .agent-threads-tabs[data-dragging] .agent-threads-tab::before,
-.agent-threads-tabs[data-dragging] .agent-threads-tab-close {
+.agent-threads-tabs[data-dragging] .agent-threads-tab-x {
   opacity: 0;
 }
 
-.agent-threads-tabs[data-dragging] .agent-threads-tab-title {
-  mask-image: none;
+.agent-threads-tabs[data-dragging] .agent-threads-tab-close {
+  background: transparent;
 }
 
-/* Marks after the title, as in a sidebar row. A mark opens and closes in width, and the negative
-   margin takes back the gap before it, so a tab changes width smoothly. */
+.agent-threads-tabs[data-dragging] .agent-threads-tab-icon {
+  opacity: 0.7;
+}
+
+.agent-threads-tabs[data-dragging] .agent-threads-tab-icon:has(.agent-threads-state) {
+  opacity: 1;
+}
+
+.agent-threads-header[data-drop-target] {
+  border-radius: var(--openbot-radius-md);
+  outline: 1px dashed var(--openbot-text-secondary);
+  outline-offset: 2px;
+  background: var(--openbot-bg-control-hover);
+}
+
 .agent-threads-tab-mark-slot {
   display: grid;
   flex: 0 0 auto;
   grid-template-columns: 0fr;
-  margin-left: -4px;
+  margin-inline-start: -4px;
   opacity: 0;
   transition:
     grid-template-columns var(--sliding-tabs-duration) var(--sliding-tabs-ease),
-    margin-left var(--sliding-tabs-duration) var(--sliding-tabs-ease),
+    margin-inline-start var(--sliding-tabs-duration) var(--sliding-tabs-ease),
     opacity var(--openbot-duration-fast) var(--openbot-ease-out);
 }
 
 .agent-threads-tab-mark-slot[data-open] {
   grid-template-columns: 1fr;
-  margin-left: 0;
+  margin-inline-start: 0;
   opacity: 1;
 }
 
@@ -388,14 +590,11 @@
   color: var(--openbot-text-secondary);
 }
 
-/* In the menu, the badges share one centred column. */
 .agent-threads-menu-item .agent-threads-tab-mark {
   width: 24px;
   justify-content: center;
 }
 
-/* An icon in a circle with a soft tint of its hue, as the wait chip of a sidebar row. The 12px icon
-   has 4px on each side, so it stays on whole pixels. */
 .agent-threads-state-icon {
   width: 20px;
   height: 20px;
@@ -418,21 +617,55 @@
   color: var(--openbot-danger-text);
 }
 
-/* The close control takes the place of the state mark on hover. The title stays clear of it. */
-.agent-threads-tab:hover .agent-threads-tab-mark {
-  opacity: 0;
-}
-
-.agent-threads-tab:hover:has(.agent-threads-tab-mark-slot[data-open]) .agent-threads-tab-title {
-  mask-image: none;
-}
-
 .agent-thread-origin {
   margin: 0;
   padding-top: var(--openbot-chat-entry-gap);
   color: var(--openbot-text-muted);
   font-size: var(--openbot-text-sm);
   line-height: var(--openbot-leading-sm);
+}
+
+.agent-thread-branch-divider {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--openbot-space-2);
+  margin: var(--openbot-space-2) 0;
+  color: var(--openbot-text-muted);
+  font-size: var(--openbot-text-sm);
+  line-height: var(--openbot-leading-sm);
+}
+
+.agent-thread-branch-divider hr {
+  height: 1px;
+  flex: 1;
+  border: 0;
+  background: var(--openbot-border);
+}
+
+.agent-thread-branch-text,
+.agent-thread-branch-divider .agent-thread-branch-link {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: var(--openbot-space-1);
+  color: inherit;
+  font-size: inherit;
+}
+
+.agent-thread-branch-text svg,
+.agent-thread-branch-link svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.agent-thread-branch-text span,
+.agent-thread-branch-link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-thread-queued {
@@ -451,12 +684,114 @@
   white-space: nowrap;
 }
 
-/* The hint holds the thread title, which can be long. It stays on the one line of the compact box. */
 .agent-thread-composer .composer-editor-placeholder {
-  right: 0;
+  inset-inline-end: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.threads-pane-scroll {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: var(--openbot-space-2) var(--openbot-space-2) var(--openbot-space-8);
+}
+
+.threads-pane-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.threads-pane-item {
+  position: relative;
+}
+
+.threads-pane-row.ui-button {
+  display: flex;
+  width: 100%;
+  height: var(--openbot-control-lg);
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--openbot-space-2);
+  padding-block: 0;
+  padding-inline: var(--openbot-space-2);
+  border-radius: var(--openbot-radius-md);
+  color: var(--openbot-text-primary);
+  font-weight: var(--openbot-weight-regular);
+  text-align: start;
+}
+
+.threads-pane-row.ui-button[aria-current="true"] {
+  background: var(--openbot-bg-control-active);
+}
+
+.threads-pane-row .agent-threads-menu-stem {
+  margin-block: 0;
+}
+
+.threads-pane-row .agent-threads-tab-mark {
+  width: 24px;
+  justify-content: center;
+}
+
+.threads-pane-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  font-size: var(--openbot-text-md);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.threads-pane-time {
+  min-width: 44px;
+  flex: none;
+  color: var(--openbot-text-muted);
+  font-size: var(--openbot-text-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.threads-pane-beside.ui-button {
+  position: absolute;
+  top: 50%;
+  inset-inline-end: var(--openbot-space-1-5);
+  translate: 0 -50%;
+  opacity: 0;
+}
+
+.threads-pane-item:is(:hover, :focus-within, [data-beside]) .threads-pane-beside.ui-button {
+  opacity: 1;
+}
+
+.threads-pane-item:is(:hover, :focus-within, [data-beside]) .threads-pane-time {
+  visibility: hidden;
+}
+
+.threads-pane-item[data-beside] .threads-pane-beside.ui-button:not(:hover) {
+  color: var(--openbot-text-muted);
+}
+
+.threads-pane-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--openbot-space-3);
+  margin: auto;
+  color: var(--openbot-text-muted);
+  font-size: var(--openbot-text-sm);
+  text-align: center;
+}
+
+.threads-pane-empty-title {
+  margin: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
